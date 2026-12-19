@@ -1045,7 +1045,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     overlay.add_overlay(&root);
     if let Some(banner) = &banner_widget {
         banner.set_valign(gtk::Align::Start);
-        banner.set_margin_top(72);
+        banner.set_margin_top(144);
         overlay.add_overlay(banner);
     }
     overlay.add_overlay(&centre);
