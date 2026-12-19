@@ -14,8 +14,7 @@ use gtk4::{self as gtk};
 use std::cell::Cell;
 use std::fs;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Runtime mode of the display manager.
@@ -163,7 +162,6 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let initial_index = if manual_login { manual_index } else { default_index };
     let current = Rc::new(Cell::new(initial_index));
     let manual_mode = Rc::new(Cell::new(manual_login));
-    let lock_index = Arc::new(AtomicUsize::new(default_index));
 
     let current_user = users.get(default_index).cloned().unwrap_or(desider::users::User {
         uid: 0,
@@ -682,9 +680,11 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     // Locked account: hide the password field and the check, showing a
     // same-sized notice instead so the layout does not move.
-    let locked_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    locked_row.set_size_request(-1, 36);
+    let locked_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    locked_row.set_size_request(-1, 38);
     locked_row.add_css_class("ddm-locked");
+    locked_row.set_halign(gtk::Align::Center);
+    locked_row.set_valign(gtk::Align::Center);
     let locked_title = gtk::Label::new(Some("不可用"));
     locked_title.add_css_class("ddm-locked-title");
     let locked_detail = gtk::Label::new(None);
@@ -694,30 +694,51 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     let field_stack = gtk::Stack::new();
     field_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    // The locked notice is taller than the password row; letting the pages
-    // keep their own height stops it from stretching the password capsule.
-    field_stack.set_vhomogeneous(false);
     field_stack.add_named(&field_row, Some("password"));
     field_stack.add_named(&locked_row, Some("locked"));
 
     field_stack.set_visible_child_name("password");
 
+    let apply_lock_state: Rc<dyn Fn(bool, u64)> = {
+        let stack = field_stack.clone();
+        let title = locked_title.clone();
+        let detail = locked_detail.clone();
+        Rc::new(move |locked, remaining| {
+            if locked {
+                stack.set_visible_child_name("locked");
+                title.set_label("不可用");
+                if remaining > 0 {
+                    let minutes = (remaining + 59) / 60;
+                    detail.set_label(&format!("请 {minutes} 分钟后再试"));
+                } else {
+                    detail.set_label("");
+                }
+            } else {
+                stack.set_visible_child_name("password");
+            }
+        })
+    };
+
     // Lock state is queried on a worker thread: the GTK main loop must never
     // block on a D-Bus call (that used to freeze the pointer after a failed
-    // authentication).
-    let (lock_tx, lock_rx) = mpsc::channel::<(usize, (bool, u64))>();
+    // authentication).  Every account is polled so selecting one can show its
+    // lock state immediately instead of waiting for a poll tick.
+    let lock_cache: Arc<Mutex<Vec<Option<(bool, u64)>>>> =
+        Arc::new(Mutex::new(vec![None; users.len()]));
     {
         let names: Vec<String> = users.iter().map(|user| user.name.clone()).collect();
-        let lock_index = Arc::clone(&lock_index);
+        let cache = Arc::clone(&lock_cache);
         if !names.is_empty() {
             std::thread::spawn(move || loop {
-                let index = lock_index
-                    .load(Ordering::Relaxed)
-                    .min(names.len().saturating_sub(1));
-                let info = crate::auth_client::account_lock_info(&names[index])
-                    .unwrap_or((false, 0));
-                if lock_tx.send((index, info)).is_err() {
-                    break;
+                for (index, name) in names.iter().enumerate() {
+                    let info =
+                        crate::auth_client::account_lock_info(name).unwrap_or((false, 0));
+                    let Ok(mut states) = cache.lock() else {
+                        return;
+                    };
+                    if index < states.len() {
+                        states[index] = Some(info);
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(1));
             });
@@ -725,26 +746,16 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     }
     {
         let current = current.clone();
-        let stack = field_stack.clone();
-        let title = locked_title.clone();
-        let detail = locked_detail.clone();
+        let cache = Arc::clone(&lock_cache);
+        let apply_lock_state = apply_lock_state.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
-            while let Ok((index, (locked, remaining))) = lock_rx.try_recv() {
-                if index != current.get() {
-                    continue;
-                }
-                if locked {
-                    stack.set_visible_child_name("locked");
-                    title.set_label("不可用");
-                    if remaining > 0 {
-                        let minutes = (remaining + 59) / 60;
-                        detail.set_label(&format!("请 {minutes} 分钟后再试"));
-                    } else {
-                        detail.set_label("");
-                    }
-                } else {
-                    stack.set_visible_child_name("password");
-                }
+            let index = current.get();
+            let state = cache
+                .lock()
+                .ok()
+                .and_then(|states| states.get(index).copied().flatten());
+            if let Some((locked, remaining)) = state {
+                apply_lock_state(locked, remaining);
             }
             gtk::glib::ControlFlow::Continue
         });
@@ -754,13 +765,13 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let apply_user: Rc<dyn Fn(usize)> = {
         let users = users.clone();
         let current = current.clone();
-        let lock_index = Arc::clone(&lock_index);
+        let lock_cache = Arc::clone(&lock_cache);
+        let apply_lock_state = apply_lock_state.clone();
         let page_a = page_a.clone();
         let page_b = page_b.clone();
         let account_stack = account_stack.clone();
         let password = password.clone();
         let status = status.clone();
-        let stack = field_stack.clone();
         let username_holder = username_holder.clone();
         let username_entry = username_entry.clone();
         let manual_mode = manual_mode.clone();
@@ -770,7 +781,6 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
             }
             let manual = index == users.len();
             current.set(index);
-            lock_index.store(index, Ordering::Relaxed);
 
             let (target_name, target_page) =
                 if account_stack.visible_child_name().as_deref() == Some("a") {
@@ -793,11 +803,19 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
             password.set_text("");
             status.set_visible(false);
-            stack.set_visible_child_name("password");
             if manual {
+                apply_lock_state(false, 0);
                 username_entry.grab_focus();
             } else {
-                password.grab_focus();
+                let state = lock_cache
+                    .lock()
+                    .ok()
+                    .and_then(|states| states.get(index).copied().flatten());
+                let (locked, remaining) = state.unwrap_or((false, 0));
+                apply_lock_state(locked, remaining);
+                if !locked {
+                    password.grab_focus();
+                }
             }
         })
     };
