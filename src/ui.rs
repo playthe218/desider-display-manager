@@ -680,17 +680,18 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     // Locked account: hide the password field and the check, showing a
     // same-sized notice instead so the layout does not move.
-    let locked_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    locked_row.set_size_request(-1, 38);
-    locked_row.add_css_class("ddm-locked");
-    locked_row.set_halign(gtk::Align::Center);
-    locked_row.set_valign(gtk::Align::Center);
+    let locked_inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let locked_title = gtk::Label::new(Some("不可用"));
     locked_title.add_css_class("ddm-locked-title");
     let locked_detail = gtk::Label::new(None);
     locked_detail.add_css_class("ddm-locked-detail");
-    locked_row.append(&locked_title);
-    locked_row.append(&locked_detail);
+    locked_inner.append(&locked_title);
+    locked_inner.append(&locked_detail);
+    let locked_row = gtk::CenterBox::new();
+    locked_row.set_center_widget(Some(&locked_inner));
+    locked_row.set_size_request(-1, 38);
+    locked_row.add_css_class("ddm-locked");
+    locked_row.set_valign(gtk::Align::Center);
 
     let field_stack = gtk::Stack::new();
     field_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
