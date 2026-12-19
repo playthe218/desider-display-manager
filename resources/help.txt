@@ -24,5 +24,10 @@ Desider Display Manager {version}
 
 配置文件:
   /etc/desider/desider-display-manager.conf  BACKGROUND=<壁纸路径>
+                                             BANNER_ENABLED=true|false
+                                             BANNER_TEXT=<横幅文字>
+                                             BANNER_IMAGE=<横幅图片路径>
+                                             PASSWORD_ONLY=true|false
+                                             AUTOLOGIN_USER/AUTOLOGIN_SESSION
   /etc/desider/weston.ini                    greeter 合成器配置
   /var/lib/desider/.config/desider/display-manager.conf  uid_min/uid_max

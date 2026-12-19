@@ -834,6 +834,10 @@ fn try_autologin() {
     let Some(user) = read_system_conf_value("AUTOLOGIN_USER") else {
         return;
     };
+    if crate::config::SystemConfig::load().password_only {
+        eprintln!("ddmd: autologin skipped for {user}: password-only login is enabled");
+        return;
+    }
 
     // Never start a second session (for example after a daemon restart or a
     // crash restart): if anybody is logged in, leave the seat alone.
