@@ -7,10 +7,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Default)]
 pub struct SystemConfig {
     pub background: Option<PathBuf>,
-    pub banner_enabled: bool,
     pub banner_text: String,
-    pub banner_image: Option<PathBuf>,
-    pub password_only: bool,
+    pub disable_user_list: bool,
+    pub autologin_user: Option<String>,
+    pub autologin_session: Option<String>,
 }
 
 const SYSTEM_CONFIG_PATH: &str = "/etc/desider/desider-display-manager.conf";
@@ -20,6 +20,24 @@ fn parse_bool(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn parse_quoted(value: &str) -> Option<String> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if (quote == b'"' || quote == b'\'') && bytes[bytes.len() - 1] == quote {
+        Some(value[1..value.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn unquote(value: &str) -> String {
+    parse_quoted(value).unwrap_or_else(|| value.to_string())
 }
 
 impl SystemConfig {
@@ -40,17 +58,25 @@ impl SystemConfig {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+            let value = value.trim();
             match key.trim() {
-                "BACKGROUND" if !value.is_empty() => {
-                    config.background = Some(PathBuf::from(value));
+                "Background" | "BACKGROUND" if !value.is_empty() => {
+                    config.background = Some(PathBuf::from(unquote(value)));
                 }
-                "BANNER_ENABLED" => config.banner_enabled = parse_bool(value),
-                "BANNER_TEXT" => config.banner_text = value.to_string(),
-                "BANNER_IMAGE" if !value.is_empty() => {
-                    config.banner_image = Some(PathBuf::from(value));
+                "BannerText" => {
+                    if let Some(text) = parse_quoted(value) {
+                        config.banner_text = text;
+                    }
                 }
-                "PASSWORD_ONLY" => config.password_only = parse_bool(value),
+                "DisableUserList" | "PASSWORD_ONLY" => {
+                    config.disable_user_list = parse_bool(value)
+                }
+                "AutologinUser" | "AUTOLOGIN_USER" if !value.is_empty() => {
+                    config.autologin_user = Some(unquote(value));
+                }
+                "AutologinSession" | "AUTOLOGIN_SESSION" if !value.is_empty() => {
+                    config.autologin_session = Some(unquote(value));
+                }
                 _ => {}
             }
         }
@@ -80,8 +106,8 @@ const DEFAULT_FILE: &str = "# Desider Display Manager configuration\n\
 #\n\
 # Inclusive range of user ids shown on the greeter.\n\
 # Narrow it if you only want some accounts.\n\
-uid_min=1000\n\
-uid_max=60000\n";
+UidMin=1000\n\
+UidMax=60000\n";
 
 /// The old default file (only uid 1000).  Existing installs are migrated.
 const OLD_DEFAULT_FILE: &str = "# Desider Display Manager configuration\n\
@@ -129,12 +155,12 @@ impl Config {
             };
             let value = value.trim();
             match key.trim() {
-                "uid_min" => {
+                "UidMin" | "uid_min" => {
                     if let Ok(parsed) = value.parse() {
                         config.uid_min = parsed;
                     }
                 }
-                "uid_max" => {
+                "UidMax" | "uid_max" => {
                     if let Ok(parsed) = value.parse() {
                         config.uid_max = parsed;
                     }
@@ -163,24 +189,25 @@ mod tests {
     fn parses_system_config() {
         let config = SystemConfig::parse(
             "# comment\n\
-             BACKGROUND=\"/usr/share/bg.png\"\n\
-             BANNER_ENABLED=yes\n\
-             BANNER_TEXT=欢迎使用\\nDesider\n\
-             BANNER_IMAGE=/usr/share/banner.png\n\
-             PASSWORD_ONLY=on\n",
+             Background=\"/usr/share/bg.png\"\n\
+             BannerText=\"AUTHORIZED ACCESS ONLY\"\n\
+             DisableUserList=on\n\
+             AutologinUser=alice\n\
+             AutologinSession=desider.desktop\n",
         );
         assert_eq!(config.background, Some(PathBuf::from("/usr/share/bg.png")));
-        assert!(config.banner_enabled);
-        assert_eq!(config.banner_text, "欢迎使用\\nDesider");
-        assert_eq!(config.banner_image, Some(PathBuf::from("/usr/share/banner.png")));
-        assert!(config.password_only);
+        assert_eq!(config.banner_text, "AUTHORIZED ACCESS ONLY");
+        assert!(config.disable_user_list);
+        assert_eq!(config.autologin_user.as_deref(), Some("alice"));
+        assert_eq!(config.autologin_session.as_deref(), Some("desider.desktop"));
     }
 
     #[test]
     fn disabled_flags_default_off() {
-        let config = SystemConfig::parse("BANNER_ENABLED=false\nPASSWORD_ONLY=0\n");
-        assert!(!config.banner_enabled);
-        assert!(!config.password_only);
+        let config = SystemConfig::parse(
+            "#BannerText=\"hidden\"\nDisableUserList=0\nBannerText=unquoted\n",
+        );
+        assert!(!config.disable_user_list);
         assert!(config.banner_text.is_empty());
     }
 }

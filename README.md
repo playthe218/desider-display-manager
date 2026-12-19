@@ -27,13 +27,12 @@ under `pam/`, `systemd/`, `dbus/`, `sysusers.d/`, `config/` and `compositor/`.
 
 `/etc/desider/desider-display-manager.conf` supports:
 
-- `BACKGROUND=` — custom greeter wallpaper path
-- `BANNER_ENABLED=true|false` — show a banner at the top of the greeter
-- `BANNER_TEXT=` — banner text (`\n` for a line break)
-- `BANNER_IMAGE=` — optional banner image shown above the text
-- `PASSWORD_ONLY=true|false` — only allow manual user name + password login
-  (hides the account picker and disables automatic login)
-- `AUTOLOGIN_USER=` / `AUTOLOGIN_SESSION=` — automatic login
+- `Background=` — custom greeter wallpaper path
+- `BannerText="..."` — text shown as a banner at the top of the greeter; the
+  value must be quoted, and the banner is hidden when the line is commented out
+- `DisableUserList=true|false` — hide the account picker so login requires a
+  user name and password, and disable automatic login
+- `AutologinUser=` / `AutologinSession=` — automatic login
 
 ## License
 

@@ -802,25 +802,6 @@ fn save_last_login(user: &str, exec: &str) {
     }
 }
 
-fn read_system_conf_value(key_name: &str) -> Option<String> {
-    let text = std::fs::read_to_string("/etc/desider/desider-display-manager.conf").ok()?;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == key_name {
-                let val = value.trim().trim_matches('"').trim_matches('\'').trim();
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 fn first_available_session_exec() -> Option<String> {
     let sessions = desider::sessions::scan();
     sessions
@@ -831,11 +812,12 @@ fn first_available_session_exec() -> Option<String> {
 }
 
 fn try_autologin() {
-    let Some(user) = read_system_conf_value("AUTOLOGIN_USER") else {
+    let config = crate::config::SystemConfig::load();
+    let Some(user) = config.autologin_user else {
         return;
     };
-    if crate::config::SystemConfig::load().password_only {
-        eprintln!("ddmd: autologin skipped for {user}: password-only login is enabled");
+    if config.disable_user_list {
+        eprintln!("ddmd: autologin skipped for {user}: the user list is disabled");
         return;
     }
 
@@ -871,8 +853,7 @@ fn try_autologin() {
         return;
     }
 
-    let exec = read_system_conf_value("AUTOLOGIN_SESSION")
-        .or_else(first_available_session_exec);
+    let exec = config.autologin_session.or_else(first_available_session_exec);
     let Some(exec) = exec else {
         eprintln!("ddmd: autologin skipped for {user}: no session found");
         return;
