@@ -7,16 +7,19 @@ use zbus::blocking::Connection;
 
 pub use desider::logind::Session;
 
+/// PAM services opened by DDM for user sessions.
+const DDM_USER_SERVICES: [&str; 2] = ["desider-session", "desider-session-x11"];
+
+fn is_ddm_user_service(service: &str) -> bool {
+    DDM_USER_SERVICES.contains(&service)
+}
+
 /// Whether the display manager already has a user session running.
 ///
 /// Used to keep the greeter from starting while somebody is logged in.
 pub fn user_sessions_active(connection: &Connection) -> Option<bool> {
     let sessions = desider::logind::list(connection)?;
-    Some(
-        sessions
-            .iter()
-            .any(|session| session.service == "desider-session"),
-    )
+    Some(sessions.iter().any(|session| session.class == "user"))
 }
 
 /// The logind session belonging to `user`'s DDM login on `tty`.
@@ -33,7 +36,7 @@ pub fn find_login(connection: &Connection, user: &str, tty: &str) -> Option<Sess
             sessions.iter().find(|session| {
                 session.user == user
                     && session.class == "user"
-                    && session.service == "desider-session"
+                    && is_ddm_user_service(&session.service)
             })
         })
         .cloned()
