@@ -262,17 +262,14 @@ tooltip.background {
 
 /* Optional top banner (BannerText). */
 .ddm-banner {
-  padding: 10px 18px;
-  border-radius: 18px;
-  background: rgba(0, 0, 0, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+  padding: 0;
 }
 
 .ddm-banner-text {
   color: #ffffff;
   font-size: 11pt;
   font-weight: 500;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
 /* Toast pill */
