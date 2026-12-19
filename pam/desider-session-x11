@@ -1,6 +1,7 @@
 #%PAM-1.0
 # Session stack for a logged-in user desktop.
 auth      required    pam_faillock.so preauth
+auth      optional    pam_unix.so
 -auth     optional    pam_gnome_keyring.so
 -auth     optional    pam_kwallet5.so
 auth      sufficient  pam_permit.so
