@@ -98,13 +98,13 @@
 
 .ddm-locked-title {
   color: rgba(255, 255, 255, 0.88);
-  font-size: 11.5pt;
+  font-size: 14pt;
   font-weight: 600;
 }
 
 .ddm-locked-detail {
   color: rgba(255, 255, 255, 0.55);
-  font-size: 8.5pt;
+  font-size: 10pt;
 }
 
 /* While PAM is verifying, the field and button simply fade out. */
@@ -301,6 +301,11 @@ tooltip.background {
   color: #ffffff;
   font-size: 12pt;
   font-weight: 700;
+}
+
+/* Person silhouette on the manual-entry ("other user") avatar. */
+.ddm-silhouette-icon {
+  color: rgba(255, 255, 255, 0.92);
 }
 
 /* Users without a custom avatar get translucent frosted glass instead of the
