@@ -149,6 +149,8 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         .filter(|user| config.includes(user.uid))
         .collect();
     users.sort_by_key(|user| user.uid);
+    // `users.len()` is the picker's sentinel index for manual entry.
+    let manual_index = users.len();
     let manual_login = users.is_empty();
 
     let (last_user, last_session) = load_last_login();
@@ -158,7 +160,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         .or_else(|| users.iter().position(|user| user.uid == 1000))
         .unwrap_or(0);
     let users = Rc::new(users);
-    let current = Rc::new(Cell::new(default_index));
+    let initial_index = if manual_login { manual_index } else { default_index };
+    let current = Rc::new(Cell::new(initial_index));
+    let manual_mode = Rc::new(Cell::new(manual_login));
     let lock_index = Arc::new(AtomicUsize::new(default_index));
 
     let current_user = users.get(default_index).cloned().unwrap_or(desider::users::User {
@@ -199,7 +203,11 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // The avatar's separation ring paints just outside the 168 px avatar.
     page_a.set_overflow(gtk::Overflow::Visible);
     page_b.set_overflow(gtk::Overflow::Visible);
-    fill_account_page(&page_a, &current_user);
+    if manual_login {
+        fill_manual_page(&page_a);
+    } else {
+        fill_account_page(&page_a, &current_user);
+    }
 
     let account_stack = gtk::Stack::new();
     account_stack.set_overflow(gtk::Overflow::Visible);
@@ -328,6 +336,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let until = lockout_until.clone();
         let password = password.clone();
         let username = username_entry.clone();
+        let manual_mode = manual_mode.clone();
         Rc::new(move || {
             if !active.get() {
                 return;
@@ -337,7 +346,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
             hide_modal(&scrim);
             password.set_editable(true);
             username.set_editable(true);
-            if manual_login && username.text().trim().is_empty() {
+            if manual_mode.get() && username.text().trim().is_empty() {
                 username.grab_focus();
             } else {
                 password.grab_focus();
@@ -434,11 +443,12 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let authenticating = authenticating.clone();
         let lockout = lockout_active.clone();
         let show_lockout = show_lockout.clone();
+        let manual_mode = manual_mode.clone();
         login_btn.clone().connect_clicked(move |btn| {
             if !btn.is_sensitive() || authenticating.get() || lockout.get() {
                 return;
             }
-            let user_name = if manual_login {
+            let user_name = if manual_mode.get() {
                 let entered = user_entry_c.text().trim().to_string();
                 if entered.is_empty() {
                     shake_row(&user_row);
@@ -447,7 +457,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 }
                 entered
             } else {
-                users_login[current_login.get()].name.clone()
+                let index = current_login
+                    .get()
+                    .min(users_login.len().saturating_sub(1));
+                users_login[index].name.clone()
             };
             if password_c.text().is_empty() {
                 // Empty password counts as a wrong password: just shake.
@@ -717,7 +730,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                         let minutes = (remaining + 59) / 60;
                         detail.set_label(&format!("请 {minutes} 分钟后再试"));
                     } else {
-                        detail.set_label("您的账户已被锁定");
+                        detail.set_label("");
                     }
                 } else {
                     stack.set_visible_child_name("password");
@@ -738,13 +751,16 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let password = password.clone();
         let status = status.clone();
         let stack = field_stack.clone();
+        let username_row = username_row.clone();
+        let username_entry = username_entry.clone();
+        let manual_mode = manual_mode.clone();
         Rc::new(move |index| {
-            if index >= users.len() {
+            if index > users.len() {
                 return;
             }
+            let manual = index == users.len();
             current.set(index);
             lock_index.store(index, Ordering::Relaxed);
-            let user = &users[index];
 
             let (target_name, target_page) =
                 if account_stack.visible_child_name().as_deref() == Some("a") {
@@ -752,19 +768,33 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 } else {
                     ("a", &page_a)
                 };
-            fill_account_page(target_page, user);
+            if manual {
+                manual_mode.set(true);
+                username_row.set_visible(true);
+                username_entry.set_text("");
+                fill_manual_page(target_page);
+            } else {
+                manual_mode.set(false);
+                username_row.set_visible(false);
+                username_entry.set_text("");
+                fill_account_page(target_page, &users[index]);
+            }
             account_stack.set_visible_child_name(target_name);
 
             password.set_text("");
-            password.grab_focus();
             status.set_visible(false);
             stack.set_visible_child_name("password");
+            if manual {
+                username_entry.grab_focus();
+            } else {
+                password.grab_focus();
+            }
         })
     };
 
     let picker = crate::picker::AvatarPicker::new(
         users.as_ref().clone(),
-        default_index,
+        initial_index,
         apply_user,
     );
 
@@ -1136,6 +1166,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let session_menu = session_revealer.clone();
         let power_menu = power_menu.clone();
         let field_stack = field_stack.clone();
+        let manual_mode = manual_mode.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(200), move || {
             let mut woke = false;
             while receiver.try_recv().is_ok() {
@@ -1155,7 +1186,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 session_menu.set_reveal_child(false);
                 power_menu.set_reveal_child(false);
                 field_stack.set_visible_child_name("password");
-                if manual_login {
+                if manual_mode.get() {
                     username_focus.grab_focus();
                 } else {
                     password_focus.grab_focus();
@@ -1698,6 +1729,21 @@ fn fill_account_page(page: &gtk::Box, user: &desider::users::User) {
     page.append(&spacer(14));
 
     let name = gtk::Label::new(Some(&user.real_name));
+    name.add_css_class("ddm-user");
+    name.set_size_request(-1, 22);
+    name.set_halign(gtk::Align::Center);
+    page.append(&name);
+}
+
+/// Fill one account page with the silhouette avatar for manual entry.
+fn fill_manual_page(page: &gtk::Box) {
+    while let Some(child) = page.first_child() {
+        page.remove(&child);
+    }
+    page.append(&crate::picker::silhouette_avatar(168, "ddm-avatar", 84));
+    page.append(&spacer(14));
+
+    let name = gtk::Label::new(Some("其他用户"));
     name.add_css_class("ddm-user");
     name.set_size_request(-1, 22);
     name.set_halign(gtk::Align::Center);
