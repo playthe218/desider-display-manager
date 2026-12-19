@@ -260,7 +260,7 @@ tooltip.background {
   font-weight: 600;
 }
 
-/* Optional top banner (BANNER_ENABLED / BANNER_TEXT / BANNER_IMAGE). */
+/* Optional top banner (BannerText). */
 .ddm-banner {
   padding: 10px 18px;
   border-radius: 18px;

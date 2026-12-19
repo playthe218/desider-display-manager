@@ -76,7 +76,7 @@ const GREETER_CSS: &str = include_str!("../resources/greeter.css");
 pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     load_greeter_css();
     let system_config = crate::config::SystemConfig::load();
-    let password_only = system_config.password_only;
+    let disable_user_list = system_config.disable_user_list;
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -149,7 +149,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // ── Users in the configured uid range ──
     // In password-only mode the account picker is disabled, so do not even
     // enumerate accounts for the greeter.
-    let mut users: Vec<_> = if password_only {
+    let mut users: Vec<_> = if disable_user_list {
         Vec::new()
     } else {
         let config = crate::config::Config::load();
@@ -922,7 +922,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     bottom_left.set_overflow(gtk::Overflow::Visible);
     bottom_left.append(&clock_pill);
     bottom_left.append(&session_pill);
-    if !password_only {
+    if !disable_user_list {
         bottom_left.append(&picker.root);
     }
     // Keep the picker's state alive for the greeter's lifetime.
@@ -1544,47 +1544,19 @@ fn load_background() -> Option<gtk::gdk::Texture> {
 
 /// Build the optional top banner from the system configuration.
 fn build_banner(config: &crate::config::SystemConfig) -> Option<gtk::Box> {
-    if !config.banner_enabled {
+    if config.banner_text.is_empty() {
         return None;
     }
 
-    let text = config.banner_text.replace("\\n", "\n");
-    let text = text.trim();
-    let image = config
-        .banner_image
-        .as_ref()
-        .and_then(|path| gtk::gdk::Texture::from_filename(path).ok())
-        .and_then(|texture| {
-            let width = texture.width() as f64;
-            let height = texture.height() as f64;
-            if width <= 0.0 || height <= 0.0 {
-                return None;
-            }
-            let picture = gtk::Picture::for_paintable(&texture);
-            picture.set_content_fit(gtk::ContentFit::Contain);
-            picture.set_can_shrink(true);
-            picture.set_halign(gtk::Align::Center);
-            Some(picture)
-        });
-
-    if image.is_none() && text.is_empty() {
-        return None;
-    }
-
-    let banner = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let banner = gtk::Box::new(gtk::Orientation::Vertical, 0);
     banner.add_css_class("ddm-banner");
     banner.set_halign(gtk::Align::Center);
-    if let Some(image) = image {
-        banner.append(&image);
-    }
-    if !text.is_empty() {
-        let label = gtk::Label::new(Some(text));
-        label.add_css_class("ddm-banner-text");
-        label.set_wrap(true);
-        label.set_justify(gtk::Justification::Center);
-        label.set_max_width_chars(80);
-        banner.append(&label);
-    }
+    let label = gtk::Label::new(Some(&config.banner_text));
+    label.add_css_class("ddm-banner-text");
+    label.set_wrap(true);
+    label.set_justify(gtk::Justification::Center);
+    label.set_max_width_chars(80);
+    banner.append(&label);
     Some(banner)
 }
 
