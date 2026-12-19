@@ -75,6 +75,8 @@ const GREETER_CSS: &str = include_str!("../resources/greeter.css");
 
 pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     load_greeter_css();
+    let system_config = crate::config::SystemConfig::load();
+    let password_only = system_config.password_only;
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -104,6 +106,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         badge_row.append(&badge);
         root.append(&badge_row);
     }
+
+    // ── Optional top banner ──
+    let banner_widget = build_banner(&system_config);
 
     // Push the bottom bar to the bottom of the screen.
     let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -142,11 +147,17 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     };
 
     // ── Users in the configured uid range ──
-    let config = crate::config::Config::load();
-    let mut users: Vec<_> = desider::users::list()
-        .into_iter()
-        .filter(|user| config.includes(user.uid))
-        .collect();
+    // In password-only mode the account picker is disabled, so do not even
+    // enumerate accounts for the greeter.
+    let mut users: Vec<_> = if password_only {
+        Vec::new()
+    } else {
+        let config = crate::config::Config::load();
+        desider::users::list()
+            .into_iter()
+            .filter(|user| config.includes(user.uid))
+            .collect()
+    };
     users.sort_by_key(|user| user.uid);
     // `users.len()` is the picker's sentinel index for manual entry.
     let manual_index = users.len();
@@ -911,7 +922,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     bottom_left.set_overflow(gtk::Overflow::Visible);
     bottom_left.append(&clock_pill);
     bottom_left.append(&session_pill);
-    bottom_left.append(&picker.root);
+    if !password_only {
+        bottom_left.append(&picker.root);
+    }
     // Keep the picker's state alive for the greeter's lifetime.
     std::mem::forget(picker);
 
@@ -1030,6 +1043,11 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let backdrop = BlurredBackdrop::new();
     overlay.set_child(Some(&backdrop));
     overlay.add_overlay(&root);
+    if let Some(banner) = &banner_widget {
+        banner.set_valign(gtk::Align::Start);
+        banner.set_margin_top(if mode == Mode::Test { 40 } else { 20 });
+        overlay.add_overlay(banner);
+    }
     overlay.add_overlay(&centre);
     overlay.add_overlay(&session_revealer);
     overlay.add_overlay(&power_menu);
@@ -1504,28 +1522,9 @@ fn load_last_login() -> (Option<String>, Option<String>) {
     (user, session)
 }
 
-fn configured_background_path() -> Option<std::path::PathBuf> {
-    let text = fs::read_to_string("/etc/desider/desider-display-manager.conf").ok()?;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "BACKGROUND" {
-                let path = value.trim().trim_matches('"').trim_matches('\'').trim();
-                if !path.is_empty() {
-                    return Some(std::path::PathBuf::from(path));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// custom wallpaper can be tried in test mode without rebuilding.
 fn load_background() -> Option<gtk::gdk::Texture> {
-    if let Some(path) = configured_background_path() {
+    if let Some(path) = crate::config::SystemConfig::load().background {
         if let Ok(texture) = gtk::gdk::Texture::from_filename(&path) {
             return Some(texture);
         }
@@ -1541,6 +1540,52 @@ fn load_background() -> Option<gtk::gdk::Texture> {
     }
 
     gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(DEFAULT_BACKGROUND)).ok()
+}
+
+/// Build the optional top banner from the system configuration.
+fn build_banner(config: &crate::config::SystemConfig) -> Option<gtk::Box> {
+    if !config.banner_enabled {
+        return None;
+    }
+
+    let text = config.banner_text.replace("\\n", "\n");
+    let text = text.trim();
+    let image = config
+        .banner_image
+        .as_ref()
+        .and_then(|path| gtk::gdk::Texture::from_filename(path).ok())
+        .and_then(|texture| {
+            let width = texture.width() as f64;
+            let height = texture.height() as f64;
+            if width <= 0.0 || height <= 0.0 {
+                return None;
+            }
+            let picture = gtk::Picture::for_paintable(&texture);
+            picture.set_content_fit(gtk::ContentFit::Contain);
+            picture.set_can_shrink(true);
+            picture.set_halign(gtk::Align::Center);
+            Some(picture)
+        });
+
+    if image.is_none() && text.is_empty() {
+        return None;
+    }
+
+    let banner = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    banner.add_css_class("ddm-banner");
+    banner.set_halign(gtk::Align::Center);
+    if let Some(image) = image {
+        banner.append(&image);
+    }
+    if !text.is_empty() {
+        let label = gtk::Label::new(Some(text));
+        label.add_css_class("ddm-banner-text");
+        label.set_wrap(true);
+        label.set_justify(gtk::Justification::Center);
+        label.set_max_width_chars(80);
+        banner.append(&label);
+    }
+    Some(banner)
 }
 
 /// Circular reveal from the bottom-right corner when the greeter starts.

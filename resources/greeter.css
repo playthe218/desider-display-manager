@@ -260,6 +260,21 @@ tooltip.background {
   font-weight: 600;
 }
 
+/* Optional top banner (BANNER_ENABLED / BANNER_TEXT / BANNER_IMAGE). */
+.ddm-banner {
+  padding: 10px 18px;
+  border-radius: 18px;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}
+
+.ddm-banner-text {
+  color: #ffffff;
+  font-size: 11pt;
+  font-weight: 500;
+}
+
 /* Toast pill */
 .ddm-toast {
   background: rgba(0, 0, 0, 0.78);
