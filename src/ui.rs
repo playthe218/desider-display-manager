@@ -230,7 +230,11 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let username_holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     username_holder.set_halign(gtk::Align::Center);
     username_holder.set_valign(gtk::Align::End);
+    // Same lead/trail geometry as the password row so both capsules line up.
+    username_holder.append(&spacer_w(42));
     username_holder.append(&username_entry);
+    username_holder.append(&spacer_w(10));
+    username_holder.append(&spacer_w(36));
     username_holder.set_visible(manual_login);
 
     let account_overlay = gtk::Overlay::new();
@@ -690,6 +694,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     let field_stack = gtk::Stack::new();
     field_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    // The locked notice is taller than the password row; letting the pages
+    // keep their own height stops it from stretching the password capsule.
+    field_stack.set_vhomogeneous(false);
     field_stack.add_named(&field_row, Some("password"));
     field_stack.add_named(&locked_row, Some("locked"));
 
