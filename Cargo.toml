@@ -1,6 +1,6 @@
 [package]
 name = "desider-display-manager"
-version = "0.1.6-beta1"
+version = "0.1.7-alpha"
 license = "GPL-3.0-or-later"
 edition = "2021"
 description = "Login screen / session chooser for the Desider desktop"
