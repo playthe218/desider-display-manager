@@ -1,0 +1,14 @@
+[package]
+name = "desider-display-manager"
+version = "0.1.6-beta1"
+license = "GPL-3.0-or-later"
+edition = "2021"
+description = "Login screen / session chooser for the Desider desktop"
+default-run = "desider-display-manager"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_10"] }
+libc = "0.2"
+zbus = { version = "5", features = ["blocking-api"] }
+libdesider = { path = "../libdesider" }
+zeroize = "1"

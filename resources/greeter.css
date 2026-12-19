@@ -1,0 +1,333 @@
+/* Desider Display Manager — greeter styles.
+ *
+ * Plain GTK widgets with Desider styling; deliberately not a libadwaita
+ * design language.  Everything floats on the live-blurred wallpaper.
+ */
+
+/* Darkening scrim over the wallpaper so content stays readable */
+.ddm-root {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.45));
+}
+
+/* Bottom-left capsule pills: time and session side by side */
+.ddm-pill {
+  background: rgba(255, 255, 255, 0.14);
+  border: none;
+  border-radius: 9999px;
+  /* Nudge the label down a touch: digits and all-caps have no descenders,
+     so a strictly em-centred baseline reads as sitting too high. */
+  min-height: 32px;
+  padding: 4px 14px 0 14px;
+}
+
+.ddm-pill.ddm-interactive:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.ddm-pill-text {
+  color: #ffffff;
+  font-size: 12.5pt;
+  font-weight: 500;
+}
+
+.ddm-session-button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  color: #ffffff;
+  font-size: 12.5pt;
+  font-weight: 500;
+}
+
+.ddm-session-button:hover {
+  background: transparent;
+  color: #ffffff;
+}
+
+/* Centre login block — no panel, just floating elements */
+.ddm-user {
+  color: #ffffff;
+  font-size: 15pt;
+  font-weight: 600;
+}
+
+.ddm-avatar {
+  min-width: 168px;
+  min-height: 168px;
+  border-radius: 9999px;
+  background-color: rgb(64, 160, 255);
+  box-shadow: 0 0 0 2px rgba(6, 6, 8, 0.40);
+}
+
+.ddm-avatar label {
+  color: #ffffff;
+  font-size: 52pt;
+  font-weight: 700;
+}
+
+.ddm-password {
+  background-color: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  border-radius: 9999px;
+  min-height: 36px;
+  padding: 0 14px;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.ddm-password text {
+  color: #ffffff;
+}
+
+/* Focused: just a touch brighter, never a different colour. */
+.ddm-password:focus,
+.ddm-password:focus-within {
+  background-color: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.34);
+  outline-style: none;
+  outline-width: 0;
+  box-shadow: none;
+  caret-color: #ffffff;
+}
+
+/* Only the entered password text turns red, and only on a failed attempt. */
+.ddm-password.ddm-error text {
+  color: #ff8a8a;
+}
+
+.ddm-locked-title {
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11.5pt;
+  font-weight: 600;
+}
+
+.ddm-locked-detail {
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 8.5pt;
+}
+
+/* While PAM is verifying, the field and button simply fade out. */
+.ddm-password:disabled,
+.ddm-password:disabled text {
+  color: rgba(255, 255, 255, 0.42);
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.10);
+}
+
+.ddm-check:disabled {
+  background: rgba(255, 255, 255, 0.10);
+  color: rgba(255, 255, 255, 0.38);
+}
+
+.ddm-check:disabled image {
+  color: rgba(255, 255, 255, 0.38);
+}
+
+.ddm-password placeholder {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+/* Caps Lock hint in the status slot; the built-in indicator keeps its
+   default styling. */
+.ddm-password .caps-lock-indicator {
+  /* The warning text below is enough; GTK's little icon is hidden. */
+  opacity: 0;
+}
+
+.ddm-caps-warning {
+  color: #ffb454;
+  font-size: 10pt;
+  font-weight: 600;
+}
+
+.ddm-status-icon {
+  color: #ffffff;
+}
+
+.ddm-status-pill {
+  /* Icons only: no text baseline nudge, and the same 36 px height as the
+     power button. */
+  min-height: 36px;
+  padding: 0 14px;
+}
+
+/* Frosted hover hints (battery level, session name, account names, ...). */
+tooltip {
+  padding: 6px 10px;
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+tooltip.background {
+  background-color: rgba(22, 22, 26, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.ddm-check {
+  /* Match the 36 px password capsule so the round button lines up with it. */
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: rgb(64, 160, 255);
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.ddm-check:hover {
+  background: rgb(84, 172, 255);
+}
+
+.ddm-check:active {
+  background: rgb(48, 140, 235);
+}
+
+.ddm-check image {
+  color: #ffffff;
+}
+
+.ddm-status {
+  color: rgba(255, 255, 255, 0.80);
+  font-size: 9.5pt;
+}
+
+.ddm-status.ddm-error {
+  color: #ff9a9a;
+}
+
+.ddm-status.ddm-ok {
+  color: #9fe8a8;
+}
+
+/* Bottom-right power menu */
+.ddm-power-btn {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: none;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.ddm-power-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.ddm-power-btn image {
+  color: #ffffff;
+}
+
+.ddm-menu-panel {
+  /* Frosted glass: the wallpaper is already blurred, and backdrop-filter
+     blurs whatever UI happens to sit behind the menu as well. */
+  background: rgba(22, 22, 26, 0.45);
+  backdrop-filter: blur(24px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  /* Match the 36 px capsules' end curvature (r = 18) so menus and pills
+     share the same rounded-corner language. */
+  border-radius: 18px;
+  padding: 6px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.40);
+}
+
+.ddm-menu-item {
+  color: #ffffff;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 12px;
+  padding: 8px 22px;
+  min-height: 34px;
+}
+
+.ddm-menu-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Test-mode badge */
+.ddm-badge {
+  padding: 3px 10px;
+  border-radius: 9999px;
+  background: rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  font-size: 9pt;
+  font-weight: 600;
+}
+
+/* Toast pill */
+.ddm-toast {
+  background: rgba(0, 0, 0, 0.78);
+  color: #ffffff;
+  padding: 8px 16px;
+  border-radius: 9999px;
+  font-size: 10pt;
+}
+
+/* Bottom bar spacing */
+.ddm-bottom {
+  margin: 0 28px 24px 28px;
+}
+
+/* Account picker */
+.ddm-user-picker {
+  padding: 0;
+}
+
+.ddm-user-chip {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 9999px;
+}
+
+.ddm-mini-avatar {
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 9999px;
+  background-color: rgb(64, 160, 255);
+  box-shadow: 0 0 0 2px rgba(6, 6, 8, 0.32), 0 0 0 3px rgba(255, 255, 255, 0.06);
+}
+
+.ddm-mini-avatar label {
+  color: #ffffff;
+  font-size: 12pt;
+  font-weight: 700;
+}
+
+/* Users without a custom avatar get translucent frosted glass instead of the
+   solid blue placeholder; the initial stays white on the dark tint.  The
+   circle itself is painted in avatar.rs: a CSS
+   border-radius background inside the account crossfade can leave a clipped
+   corner when switching users. */
+.ddm-avatar.desider-avatar-fallback,
+.ddm-mini-avatar.desider-avatar-fallback {
+  background-color: transparent;
+  /* The ring is painted in avatar.rs together with the glass circle. */
+  box-shadow: none;
+}
+
+/* Shared security lockout: full-screen black frosted glass. */
+.ddm-lockout {
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(30px);
+}
+
+.ddm-lockout-title {
+  color: #ffffff;
+  font-size: 22pt;
+  font-weight: 600;
+}
+
+.ddm-lockout-detail {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13pt;
+}

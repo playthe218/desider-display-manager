@@ -1,0 +1,1082 @@
+//! Privileged D-Bus backend for the Desider Display Manager.
+//!
+//! Runs as root (systemd unit `desider-display-manager.service`) while the
+//! greeter UI stays unprivileged.  All password verification happens here.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::Connection;
+use zbus::interface;
+use zeroize::Zeroizing;
+
+use crate::sessions;
+use crate::vt;
+
+/// Account the greeter runs as.
+const GREETER_USER: &str = "desider";
+/// VT the greeter lives on; user sessions start at tty2.
+const GREETER_TTY: &str = "tty1";
+
+struct DisplayManager;
+
+struct AuthToken {
+    user: String,
+    token: String,
+    password: Option<Zeroizing<String>>,
+    created: Instant,
+}
+
+/// A user session the daemon launched and still owns.
+struct SessionRecord {
+    tty: String,
+    started: Instant,
+}
+
+fn tokens() -> &'static Mutex<Vec<AuthToken>> {
+    static TOKENS: OnceLock<Mutex<Vec<AuthToken>>> = OnceLock::new();
+    TOKENS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn session_records() -> &'static Mutex<BTreeMap<String, SessionRecord>> {
+    static SESSIONS: OnceLock<Mutex<BTreeMap<String, SessionRecord>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn daemon_connection() -> &'static OnceLock<Connection> {
+    static CONNECTION: OnceLock<Connection> = OnceLock::new();
+    &CONNECTION
+}
+
+fn random_token() -> Result<String, String> {
+    use std::io::Read;
+
+    let mut bytes = [0u8; 16];
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|err| format!("failed to open /dev/urandom: {err}"))?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|err| format!("failed to read /dev/urandom: {err}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn issue_token(user: &str, password: &str) -> Result<String, String> {
+    let token = random_token()?;
+    let mut store = tokens().lock().unwrap_or_else(|e| e.into_inner());
+    store.retain(|entry| entry.created.elapsed() < Duration::from_secs(120));
+    store.push(AuthToken {
+        user: user.to_string(),
+        token: token.clone(),
+        password: Some(Zeroizing::new(password.to_string())),
+        created: Instant::now(),
+    });
+    Ok(token)
+}
+
+fn take_token(user: &str, token: &str) -> Option<Option<Zeroizing<String>>> {
+    let mut store = tokens().lock().unwrap_or_else(|e| e.into_inner());
+    store.retain(|entry| entry.created.elapsed() < Duration::from_secs(120));
+    if let Some(index) = store
+        .iter()
+        .position(|entry| entry.user == user && entry.token == token)
+    {
+        Some(store.remove(index).password)
+    } else {
+        None
+    }
+}
+
+/// Failed password attempts before the shared lockout starts.
+const LOCKOUT_AFTER: u32 = 5;
+
+#[derive(Clone, Copy)]
+struct LockWindow {
+    until: Instant,
+    total: Duration,
+}
+
+#[derive(Default)]
+struct SecurityState {
+    failures: u32,
+    locked: Option<LockWindow>,
+}
+
+fn security_state() -> &'static Mutex<SecurityState> {
+    static STATE: OnceLock<Mutex<SecurityState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SecurityState::default()))
+}
+
+/// Lockout duration for the n-th failed password attempt (all users share the
+/// counter): 5 → 1 min, 6 → 5 min, 7 → 15 min, 8+ → 1 hour.
+fn lockout_duration(failures: u32) -> Option<Duration> {
+    if failures < LOCKOUT_AFTER {
+        return None;
+    }
+    match failures {
+        5 => Some(Duration::from_secs(60)),
+        6 => Some(Duration::from_secs(300)),
+        7 => Some(Duration::from_secs(900)),
+        _ => Some(Duration::from_secs(3600)),
+    }
+}
+
+/// `(locked, remaining_secs, total_secs)` for the shared lockout.
+fn security_lock_info() -> (bool, u64, u64) {
+    let state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+    match state.locked {
+        Some(window) if window.until > Instant::now() => {
+            let remaining = window.until - Instant::now();
+            (true, remaining.as_secs().max(1), window.total.as_secs())
+        }
+        _ => (false, 0, 0),
+    }
+}
+
+/// Count one failed password and start a lockout when the ladder says so.
+fn note_failed_authentication() {
+    let now = Instant::now();
+    let (failures, duration) = {
+        let mut state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.locked.is_some_and(|window| window.until > now) {
+            return;
+        }
+
+        state.failures += 1;
+        let duration = lockout_duration(state.failures);
+        if let Some(duration) = duration {
+            state.locked = Some(LockWindow {
+                until: now + duration,
+                total: duration,
+            });
+        }
+        (state.failures, duration)
+    };
+
+    let Some(duration) = duration else {
+        eprintln!("ddm: failed password ({failures} total) — not locked out yet");
+        return;
+    };
+
+    let blocked = vt::lock_switching();
+    eprintln!(
+        "ddm: security lockout after {failures} failed attempts: {}s; VT switching {}",
+        duration.as_secs(),
+        if blocked { "blocked" } else { "NOT blocked" }
+    );
+
+    // The daemon owns the lock: unlock even if the greeter goes away.
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        expire_security_lock();
+    });
+}
+
+fn expire_security_lock() {
+    let expired = {
+        let mut state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.locked.take()
+    };
+    if expired.is_none() {
+        return;
+    }
+
+    let unlocked = vt::unlock_switching();
+    eprintln!(
+        "ddm: security lockout ended; VT switching {}",
+        if unlocked { "unblocked" } else { "could not be unblocked" }
+    );
+}
+
+fn auth_gate() -> &'static Mutex<()> {
+    static AUTH_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    AUTH_GATE.get_or_init(|| Mutex::new(()))
+}
+
+fn reset_security_failures() {
+    let mut state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.failures = 0;
+    state.locked = None;
+}
+
+#[interface(name = "org.desider.DisplayManager")]
+impl DisplayManager {
+    /// Verify `user`/`password` against PAM.  Returns `(ok, message)`.
+    #[zbus(name = "Authenticate")]
+    fn authenticate(&self, user: String, password: String) -> (bool, String) {
+        // The D-Bus reply never contains the password; wipe the owned copy on
+        // every return path (Zeroizing's Drop).
+        let password = Zeroizing::new(password);
+        let _guard = auth_gate().lock().unwrap_or_else(|e| e.into_inner());
+        if let (true, remaining, _) = security_lock_info() {
+            return (false, format!("locked:{remaining}"));
+        }
+
+        match desider::auth::authenticate(&user, password.as_str()) {
+            Ok(()) => {
+                reset_security_failures();
+                match issue_token(&user, password.as_str()) {
+                    Ok(token) => {
+                        eprintln!("ddmd: authenticated {user}");
+                        (true, token)
+                    }
+                    Err(err) => {
+                        eprintln!("ddmd: token generation failed for {user}: {err}");
+                        (false, err)
+                    }
+                }
+            }
+            Err(desider::auth::AuthError::Failed(message)) => {
+                eprintln!("ddmd: authentication failed for {user}: {message}");
+                note_failed_authentication();
+                (false, message)
+            }
+            Err(err) => {
+                eprintln!("ddmd: authentication error for {user}: {err}");
+                (false, err.to_string())
+            }
+        }
+    }
+
+    /// Shared security lockout: `(locked, remaining_secs, total_secs)`.
+    #[zbus(name = "AuthLockInfo")]
+    fn auth_lock_info(&self) -> (bool, u64, u64) {
+        security_lock_info()
+    }
+
+    /// Launch the selected session for an authenticated user.
+    #[zbus(name = "StartSession")]
+    fn start_session(&self, user: String, token: String, exec: String) -> (bool, String) {
+        let Some(password) = take_token(&user, &token) else {
+            return (false, "invalid or expired authentication token".into());
+        };
+        match start_user_session(
+            &user,
+            &exec,
+            password.as_ref().map(|value| value.as_str()),
+        ) {
+            Ok(()) => (true, String::new()),
+            Err(err) => {
+                eprintln!("ddmd: session start failed for {user}: {err}");
+                (false, err)
+            }
+        }
+    }
+
+    /// Power actions for the greeter, performed by the privileged backend.
+    #[zbus(name = "PowerOff")]
+    fn power_off(&self) -> (bool, String) {
+        power_action("PowerOff")
+    }
+
+    #[zbus(name = "Reboot")]
+    fn reboot(&self) -> (bool, String) {
+        power_action("Reboot")
+    }
+
+    #[zbus(name = "Suspend")]
+    fn suspend(&self) -> (bool, String) {
+        power_action("Suspend")
+    }
+
+    /// Whether the account is locked (AccountsService, shadow or faillock).
+    /// The backend runs as root, so the greeter does not need to read
+    /// privileged lock files itself.
+    #[zbus(name = "AccountLocked")]
+    fn account_locked(&self, user: String) -> bool {
+        self.account_lock_info(user).0
+    }
+
+    /// Lock state plus remaining lockout seconds (0 = permanent).
+    ///
+    /// Per-account throttling stays in PAM (`pam_faillock`); the shared
+    /// lockout below is DDM's own cross-account defence and is independent
+    /// of PAM.
+    #[zbus(name = "AccountLockInfo")]
+    fn account_lock_info(&self, user: String) -> (bool, u64) {
+        if let Some(status) = desider::auth::faillock_status(&user) {
+            return (true, status.remaining_secs);
+        }
+        (desider::auth::account_locked(&user).unwrap_or(false), 0)
+    }
+
+    /// Accounts with a real login session right now (greeter excluded).
+    ///
+    /// The greeter asks this before shutting down or rebooting: if somebody
+    /// else is logged in, the action would throw away their unsaved work.
+    #[zbus(name = "LoggedInUsers")]
+    fn logged_in_users(&self) -> zbus::fdo::Result<Vec<String>> {
+        desider::logind::connection()
+            .and_then(|connection| desider::logind::logged_in_users(&connection))
+            .ok_or_else(|| zbus::fdo::Error::Failed("cannot query logind".into()))
+    }
+
+    /// Username of the account the greeter should show by default.
+    #[zbus(name = "DefaultUser")]
+    fn default_user(&self) -> String {
+        desider::users::list()
+            .into_iter()
+            .find(|user| user.uid == 1000)
+            .map(|user| user.name)
+            .unwrap_or_default()
+    }
+
+    /// Emitted after a user session ended: the greeter clears its login
+    /// state and gets focus back (the daemon also switches to its VT).
+    #[zbus(signal)]
+    async fn greeter_wake(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        reason: String,
+    ) -> zbus::Result<()>;
+}
+
+fn power_action(method: &str) -> (bool, String) {
+    let result = Connection::system()
+        .and_then(|connection| {
+            connection.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                method,
+                &(false,),
+            )
+        })
+        .map(|_| ())
+        .map_err(|err| err.to_string());
+
+    match result {
+        Ok(()) => (true, String::new()),
+        Err(err) => (false, err),
+    }
+}
+
+/// Reserve a VT for `user` and remember it until the session ends.
+fn reserve_tty(user: &str) -> Result<String, String> {
+    let mut store = session_records().lock().unwrap_or_else(|e| e.into_inner());
+    if store.contains_key(user) {
+        return Err(format!("{user} already has a running session"));
+    }
+
+    let mut used = BTreeSet::new();
+    for record in store.values() {
+        if let Some(number) = vt::vtnr(&record.tty) {
+            used.insert(number);
+        }
+    }
+    match desider::logind::connection().and_then(|connection| desider::logind::used_vts(&connection)) {
+        Some(vts) => used.extend(vts),
+        None => eprintln!("ddm: cannot read logind sessions; using local VT reservations only"),
+    }
+
+    let Some(number) = vt::pick_free_vt(&used) else {
+        return Err("no free virtual terminal (tty2-tty63 are in use)".into());
+    };
+    let tty = format!("tty{number}");
+    eprintln!(
+        "ddm: VTs in use: {:?}; giving {user} {tty}",
+        used.iter().collect::<Vec<_>>()
+    );
+
+    store.insert(
+        user.to_string(),
+        SessionRecord {
+            tty: tty.clone(),
+            started: Instant::now(),
+        },
+    );
+    Ok(tty)
+}
+
+fn release_tty(user: &str) -> Option<SessionRecord> {
+    session_records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(user)
+}
+
+fn start_user_session(user: &str, exec: &str, password: Option<&str>) -> Result<(), String> {
+    let user = user.trim();
+    if user.is_empty()
+        || !user
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+    {
+        return Err("invalid user name".into());
+    }
+
+    let raw_exec = exec.trim();
+    if desider::sessions::strip_desktop_codes(raw_exec).is_empty() {
+        return Err("no session command".into());
+    }
+    let Some(session) = desider::sessions::find_by_exec(raw_exec) else {
+        return Err("session command is not in system session definitions".into());
+    };
+    let exec = session.cleaned_exec();
+
+    let tty = reserve_tty(user)?;
+    match spawn_user_session(user, &tty, &exec, password, &session) {
+        Ok(child) => {
+            eprintln!("ddm: started session for {user} on {tty}");
+            let user_owned = user.to_string();
+            save_last_login(user, &exec);
+            std::thread::spawn(move || monitor_user_session(user_owned, tty, child));
+            Ok(())
+        }
+        Err(err) => {
+            release_tty(user);
+            if let Some(number) = vt::vtnr(&tty) {
+                vt::set_text(number);
+                // The helper may already have switched to the target VT
+                // before failing; bring the greeter back so it can show the
+                // error instead of leaving a black screen behind.
+                if vt::active_vt() == Some(number) {
+                    activate_greeter();
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn spawn_user_session(
+    user: &str,
+    tty: &str,
+    exec: &str,
+    password: Option<&str>,
+    session: &desider::sessions::DesktopSession,
+) -> Result<std::process::Child, String> {
+    // The newly active VT would otherwise get a getty prompt on top of the
+    // compositor (logind's autovt does not know about our sessions).
+    stop_getty(tty);
+
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["--user-session", user, tty, exec]);
+    // Desktop identity for the session helper; it sets XDG_SESSION_DESKTOP /
+    // XDG_CURRENT_DESKTOP / XDG_SESSION_TYPE from these instead of
+    // hard-coding Desider.
+    cmd.env("DDM_SESSION_DESKTOP", &session.id);
+    cmd.env("DDM_SESSION_NAMES", session.current_desktop());
+    cmd.env("DDM_SESSION_TYPE", session.kind.xdg_type());
+    if password.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    if let Some(pw) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(pw.as_bytes());
+        }
+    }
+
+    // "Started" must mean the session really exists: wait for logind to
+    // report it instead of sleeping for an arbitrary moment, then wait for
+    // the seat to actually show its VT.
+    let connection = desider::logind::connection();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = None;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("user session exited immediately ({status})"));
+        }
+
+        if let Some(connection) = &connection {
+            if let Some(session) = sessions::find_login(connection, user, tty) {
+                found = Some(session);
+                break;
+            }
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if let Some(session) = &found {
+        if !session.tty.is_empty() && session.tty != tty {
+            eprintln!(
+                "ddm: {user} session reports {}/VT{} (expected {tty})",
+                session.tty, session.vt_nr
+            );
+        }
+    } else {
+        // Never kill a session just because logind looks wrong: the helper
+        // may already have exec'd a working desktop.  Only a child that
+        // exited is a real failure.
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("user session exited ({status})"));
+        }
+        eprintln!(
+            "ddm: warning: {user}'s session on {tty} is running but logind does not report it"
+        );
+    }
+
+    if let Some(number) = vt::vtnr(tty) {
+        let switch_deadline = Instant::now() + Duration::from_secs(3);
+        while vt::active_vt() != Some(number) && Instant::now() < switch_deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if vt::active_vt() != Some(number) {
+            eprintln!("ddm: {user} session on {tty} never became the active VT");
+        }
+    }
+
+    // logind's autovt can still spawn a getty while the VT is being switched
+    // to; stop it once more now that the session owns the terminal.
+    stop_getty(tty);
+
+    Ok(child)
+}
+
+/// Watch one session until logind says it is gone.
+///
+/// The session's process exiting is only a hint: some session managers
+/// daemonize, and a crashed compositor can leave applications behind.  The
+/// logind session is the authority for "this login is over".
+fn monitor_user_session(user: String, tty: String, mut child: std::process::Child) {
+    let mut connection = desider::logind::connection();
+    let mut absent = 0u32;
+    let mut seen = false;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+
+        if connection.is_none() {
+            connection = desider::logind::connection();
+        }
+        let present = connection
+            .as_ref()
+            .map(|connection| sessions::find_login(connection, &user, &tty).is_some());
+
+        match present {
+            Some(true) => {
+                absent = 0;
+                seen = true;
+            }
+            Some(false) => {
+                // Once logind has seen the session, its disappearance is the
+                // authority.  If it never reported the session, only the
+                // process exiting means the login is over.
+                if seen || matches!(child.try_wait(), Ok(Some(_))) {
+                    absent += 1;
+                }
+            }
+            None => {
+                // logind is unreachable; the child exiting is all we have.
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    absent += 1;
+                }
+            }
+        }
+
+        if absent >= 2 {
+            let _ = child.kill();
+            let _ = child.wait();
+            end_user_session(&user, &tty);
+            return;
+        }
+    }
+}
+
+fn end_user_session(user: &str, tty: &str) {
+    let lifetime = release_tty(user).map(|record| record.started.elapsed());
+    let ended_vt = vt::vtnr(tty);
+    if let Some(number) = vt::vtnr(tty) {
+        // Do not leave a permanently black text console behind.
+        vt::set_text(number);
+    }
+
+    eprintln!(
+        "ddm: session for {user} on {tty} ended{}",
+        lifetime
+            .map(|elapsed| format!(" after {}s", elapsed.as_secs()))
+            .unwrap_or_default()
+    );
+
+    wake_greeter("session-ended");
+
+    // Only take the display back when it is not being used for something
+    // else: another logged-in user may be looking at their own VT.
+    if !should_return_to_greeter(ended_vt) {
+        return;
+    }
+
+    // Give the greeter's main loop a moment to clear its login state before
+    // the VT becomes visible again.
+    std::thread::sleep(Duration::from_millis(120));
+    activate_greeter();
+}
+
+fn should_return_to_greeter(ended_vt: Option<u32>) -> bool {
+    let active = vt::active_vt();
+    let greeter_vt = vt::vtnr(GREETER_TTY);
+    if active == greeter_vt {
+        return false;
+    }
+    if active == ended_vt {
+        return true;
+    }
+
+    // The active VT may belong to another user session; leave it alone.
+    let Some(connection) = desider::logind::connection() else {
+        return true;
+    };
+    let Some(active) = active else {
+        return true;
+    };
+    match desider::logind::list(&connection) {
+        Some(sessions) => !sessions.iter().any(|session| {
+            session.class == "user" && vt::vtnr(&session.tty) == Some(active)
+        }),
+        None => true,
+    }
+}
+
+fn wake_greeter(reason: &str) {
+    let Some(connection) = daemon_connection().get() else {
+        return;
+    };
+    let Ok(interface) = connection
+        .object_server()
+        .interface::<_, DisplayManager>("/org/desider/DisplayManager")
+    else {
+        eprintln!("ddm: cannot emit GreeterWake: interface unavailable");
+        return;
+    };
+
+    let emitter = interface.signal_emitter();
+    if let Err(err) = zbus::block_on(DisplayManager::greeter_wake(&emitter, reason.to_string())) {
+        eprintln!("ddm: cannot emit GreeterWake: {err}");
+    }
+}
+
+fn activate_greeter() {
+    let number = vt::vtnr(GREETER_TTY).unwrap_or(1);
+
+    if let Some(connection) = desider::logind::connection() {
+        if let Some(greeter) = sessions::find_greeter(&connection) {
+            if desider::logind::activate(&connection, &greeter.id)
+                && vt::wait_active(number, Duration::from_millis(1500))
+            {
+                eprintln!("ddm: switched back to the greeter (VT {number})");
+                return;
+            }
+        }
+    }
+
+    if vt::activate(number) {
+        eprintln!("ddm: switched back to VT {number} (chvt fallback)");
+    } else {
+        eprintln!("ddm: could not switch back to the greeter VT {number}");
+    }
+}
+
+/// Take a VT away from logind's autovt before a session starts there.
+fn stop_getty(tty: &str) {
+    let Some(number) = vt::vtnr(tty) else {
+        return;
+    };
+    let unit = format!("getty@tty{number}.service");
+    let Some(connection) = desider::logind::connection() else {
+        return;
+    };
+    let _ = connection.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.systemd1.Manager"),
+        "StopUnit",
+        &(unit.as_str(), "replace"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+/// Run the privileged backend.  When `session_bus` is true (development),
+/// the greeter is not spawned.
+/// Directory for the last-login hint.  It must stay root-owned: the greeter
+/// runs as `desider` and must not be able to replace the file (in particular
+/// not with a symlink that the root daemon would follow).
+const LAST_LOGIN_DIR: &str = "/var/lib/desider-display-manager";
+const LAST_LOGIN_FILE: &str = "/var/lib/desider-display-manager/last-login";
+
+fn save_last_login(user: &str, exec: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let dir = std::path::Path::new(LAST_LOGIN_DIR);
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("ddm: cannot create {LAST_LOGIN_DIR}: {err}");
+        return;
+    }
+
+    let content = format!("user={user}\nsession={exec}\n");
+    let tmp = dir.join("last-login.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        drop(file);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::rename(&tmp, LAST_LOGIN_FILE)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("ddm: cannot save last-login: {err}");
+    }
+}
+
+fn read_system_conf_value(key_name: &str) -> Option<String> {
+    let text = std::fs::read_to_string("/etc/desider/desider-display-manager.conf").ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == key_name {
+                let val = value.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_available_session_exec() -> Option<String> {
+    let sessions = desider::sessions::scan();
+    sessions
+        .iter()
+        .find(|session| session.kind == desider::sessions::SessionKind::Wayland)
+        .or_else(|| sessions.first())
+        .map(|session| session.exec.clone())
+}
+
+fn try_autologin() {
+    let Some(user) = read_system_conf_value("AUTOLOGIN_USER") else {
+        return;
+    };
+
+    // Never start a second session (for example after a daemon restart or a
+    // crash restart): if anybody is logged in, leave the seat alone.
+    match desider::logind::connection().and_then(|connection| desider::logind::logged_in_users(&connection)) {
+        Some(users) if users.is_empty() => {}
+        Some(_) => {
+            eprintln!("ddmd: autologin skipped for {user}: a user session is already active");
+            return;
+        }
+        None => {
+            eprintln!("ddmd: autologin skipped for {user}: cannot query logind");
+            return;
+        }
+    }
+
+    // Autologin skips Authenticate (and its pam_acct_mgmt), so enforce the
+    // account lock checks here too.
+    match desider::auth::account_locked(&user) {
+        Some(false) => {}
+        Some(true) => {
+            eprintln!("ddmd: autologin skipped for {user}: account is locked");
+            return;
+        }
+        None => {
+            eprintln!("ddmd: autologin skipped for {user}: cannot verify account state");
+            return;
+        }
+    }
+    if desider::auth::faillock_status(&user).is_some() {
+        eprintln!("ddmd: autologin skipped for {user}: account is locked out by pam_faillock");
+        return;
+    }
+
+    let exec = read_system_conf_value("AUTOLOGIN_SESSION")
+        .or_else(first_available_session_exec);
+    let Some(exec) = exec else {
+        eprintln!("ddmd: autologin skipped for {user}: no session found");
+        return;
+    };
+    match start_user_session(&user, &exec, None) {
+        Ok(()) => eprintln!("ddmd: autologin started session for {user}"),
+        Err(err) => eprintln!("ddmd: autologin failed for {user}: {err}"),
+    }
+}
+
+pub fn run_display_manager(session_bus: bool) {
+    if !session_bus {
+        // A previous daemon may have died while the security lockout held VT
+        // switching; the kernel flag survives process death, so clear it.
+        vt::unlock_switching();
+        try_autologin();
+        std::thread::spawn(supervise_greeter);
+    }
+
+    let connection = if session_bus {
+        Connection::session()
+    } else {
+        Connection::system()
+    }
+    .unwrap_or_else(|err| {
+        eprintln!("ddm: cannot connect to the bus: {err}");
+        std::process::exit(1);
+    });
+
+    connection
+        .object_server()
+        .at("/org/desider/DisplayManager", DisplayManager)
+        .unwrap_or_else(|err| {
+            eprintln!("ddm: cannot export interface: {err}");
+            std::process::exit(1);
+        });
+
+    connection
+        .request_name("org.desider.DisplayManager")
+        .unwrap_or_else(|err| {
+            eprintln!("ddm: cannot own org.desider.DisplayManager: {err}");
+            std::process::exit(1);
+        });
+
+    let _ = daemon_connection().set(connection.clone());
+
+    eprintln!(
+        "ddm: serving on {} bus as org.desider.DisplayManager",
+        if session_bus { "session" } else { "system" }
+    );
+
+    loop {
+        std::thread::park();
+    }
+}
+
+fn supervise_greeter() {
+    loop {
+        // Never start the greeter while one of our own user sessions runs:
+        // its startup would switch the VT away from the logged-in user.
+        if greeter_should_wait() {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                eprintln!("ddm: current_exe failed: {err}");
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+
+        match Command::new(exe)
+            .args(["--greeter-session", GREETER_USER, "/dev/tty1"])
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.wait();
+                eprintln!("ddm: greeter exited; restarting");
+            }
+            Err(err) => eprintln!("ddm: cannot spawn greeter: {err}"),
+        }
+
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn greeter_should_wait() -> bool {
+    let locally_running = session_records()
+        .lock()
+        .map(|records| !records.is_empty())
+        .unwrap_or(false);
+    if locally_running {
+        return true;
+    }
+
+    desider::logind::connection()
+        .and_then(|connection| sessions::user_sessions_active(&connection))
+        .unwrap_or(false)
+}
+
+/// Child mode: open the greeter PAM session, drop to the greeter user and
+/// exec weston with the greeter inside it.
+pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
+    unsafe {
+        libc::setsid();
+    }
+
+    let pam_tty = format!("/dev/{}", tty.trim_start_matches("/dev/"));
+    let environment = desider::auth::open_session("desider-greeter", user, &pam_tty)
+        .map_err(|err| err.to_string())?;
+    apply_environment(&environment);
+    std::env::set_var("XDG_SESSION_TYPE", "wayland");
+    std::env::set_var("XDG_SESSION_CLASS", "greeter");
+    std::env::set_var("XDG_CURRENT_DESKTOP", "Desider");
+    std::env::set_var("XDG_SESSION_DESKTOP", "Desider");
+    prepare_vt_environment(tty);
+
+    stop_getty(tty);
+    activate_own_session(user, tty);
+
+    desider::auth::switch_user(user)?;
+
+    let err = Command::new("/usr/bin/weston")
+        .args([
+            "--config=/etc/desider/weston.ini",
+            "--shell=kiosk",
+            "--",
+            "/usr/bin/desider-display-manager",
+            "--greeter",
+        ])
+        .exec();
+    Err(format!("weston exec failed: {err}"))
+}
+
+/// Child mode: open a user PAM session and exec the selected session.
+pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
+    unsafe {
+        libc::setsid();
+    }
+
+    // The daemon passes the session's desktop identity; fall back to the old
+    // Desider defaults if the helper was invoked without it.
+    let session_kind = match std::env::var("DDM_SESSION_TYPE").ok().as_deref() {
+        Some("x11") => desider::sessions::SessionKind::X11,
+        _ => desider::sessions::SessionKind::Wayland,
+    };
+    let desktop_id = std::env::var("DDM_SESSION_DESKTOP")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let desktop_names = std::env::var("DDM_SESSION_NAMES")
+        .ok()
+        .filter(|value| !value.is_empty());
+    for name in ["DDM_SESSION_DESKTOP", "DDM_SESSION_NAMES", "DDM_SESSION_TYPE"] {
+        std::env::remove_var(name);
+    }
+
+    // Read optional password passed via stdin pipe for keyring unlock.  The
+    // buffer is zeroized on drop; on a successful exec the address space is
+    // replaced anyway.
+    let mut pw_buf = Zeroizing::new(String::new());
+    let password = {
+        use std::io::Read;
+        if std::io::stdin().read_to_string(&mut *pw_buf).is_ok() && !pw_buf.is_empty() {
+            Some(pw_buf.as_str())
+        } else {
+            None
+        }
+    };
+
+    // PAM_TTY is conventionally the absolute device path (the greeter passes
+    // `/dev/tty1` too); logind derives the session's TTY from it.
+    let pam_tty = format!("/dev/{}", tty.trim_start_matches("/dev/"));
+    let environment = desider::auth::open_session_with_password(
+        session_kind.pam_service(),
+        user,
+        &pam_tty,
+        password,
+    )
+    .map_err(|err| err.to_string())?;
+    apply_environment(&environment);
+    std::env::set_var("XDG_SESSION_TYPE", session_kind.xdg_type());
+    std::env::set_var("XDG_SESSION_CLASS", "user");
+    std::env::set_var(
+        "XDG_CURRENT_DESKTOP",
+        desktop_names.unwrap_or_else(|| "Desider".to_string()),
+    );
+    std::env::set_var(
+        "XDG_SESSION_DESKTOP",
+        desktop_id.unwrap_or_else(|| "Desider".to_string()),
+    );
+    prepare_vt_environment(tty);
+
+    stop_getty(tty);
+    activate_own_session(user, tty);
+    // The autovt may have been started while the VT was switching.
+    stop_getty(tty);
+
+    desider::auth::switch_user(user)?;
+
+    let err = Command::new("/bin/sh").arg("-c").arg(exec).exec();
+    Err(format!("session exec failed: {err}"))
+}
+
+fn prepare_vt_environment(tty: &str) {
+    if let Some(number) = vt::vtnr(tty) {
+        if std::env::var_os("XDG_VTNR").is_none() {
+            std::env::set_var("XDG_VTNR", number.to_string());
+        }
+    }
+    if std::env::var_os("XDG_SEAT").is_none() {
+        std::env::set_var("XDG_SEAT", "seat0");
+    }
+}
+
+/// Switch the seat to `tty` and put the console into graphics mode.
+fn activate_own_session(user: &str, tty: &str) {
+    let Some(number) = vt::vtnr(tty) else {
+        return;
+    };
+
+    if vt::active_vt() != Some(number) {
+        let mut activated = false;
+        if let Some(connection) = desider::logind::connection() {
+            if let Ok(id) = std::env::var("XDG_SESSION_ID") {
+                activated = desider::logind::activate(&connection, &id);
+            }
+            if !activated {
+                if let Some(session) = sessions::find_login(&connection, user, tty) {
+                    activated = desider::logind::activate(&connection, &session.id);
+                }
+            }
+        }
+
+        if activated {
+            activated = vt::wait_active(number, Duration::from_millis(1500));
+        }
+        if !activated {
+            vt::activate(number);
+            activated = vt::wait_active(number, Duration::from_millis(1500));
+        }
+        if !activated {
+            eprintln!("ddm: VT {number} did not become active");
+        }
+    }
+
+    // Black until the compositor draws its first frame: no text-console
+    // flash between the VT switch and the session.
+    vt::set_graphics(number);
+}
+
+fn apply_environment(entries: &[String]) {
+    for entry in entries {
+        if let Some((key, value)) = entry.split_once('=') {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lockout_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn lockout_ladder() {
+        assert_eq!(lockout_duration(0), None);
+        assert_eq!(lockout_duration(4), None);
+        assert_eq!(lockout_duration(5), Some(Duration::from_secs(60)));
+        assert_eq!(lockout_duration(6), Some(Duration::from_secs(300)));
+        assert_eq!(lockout_duration(7), Some(Duration::from_secs(900)));
+        assert_eq!(lockout_duration(8), Some(Duration::from_secs(3600)));
+        assert_eq!(lockout_duration(99), Some(Duration::from_secs(3600)));
+    }
+}

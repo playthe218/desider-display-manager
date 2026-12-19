@@ -1,0 +1,20 @@
+/target/
+/Cargo.lock
+
+*.pkg.tar.*
+*.src.tar.*
+.SRCINFO
+
+# Local review notes
+REVIEW.md
+
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+.claude/settings.local.json

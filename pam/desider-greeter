@@ -1,0 +1,7 @@
+#%PAM-1.0
+# Session stack for the unprivileged greeter compositor (cage).
+# systemd opens this via PAMName= and also runs account management.
+auth      sufficient  pam_permit.so
+account   sufficient  pam_permit.so
+session   optional    pam_systemd.so type=wayland class=greeter
+session   optional    pam_unix.so
