@@ -1,0 +1,28 @@
+Desider Display Manager {version}
+
+用法:
+  desider-display-manager [选项]
+
+运行模式:
+  (无参数), --greeter       显示登录界面（真实模式要求以 desider 用户运行）
+  --display-manager         以 root 运行显示管理器守护进程（systemd 服务使用）
+  --test                    测试模式：不启动会话、不修改系统，Esc 退出
+  --screenshot <路径>       测试模式下渲染一帧 PNG 后退出
+
+开发选项:
+  --session                 开发用守护进程：走 session bus，不启动 greeter
+  -h, --help                显示本帮助
+  -V, --version             显示版本
+
+环境变量（开发/调试）:
+  DESIDER_DDM_BUS=session   greeter 通过 session bus 连接 --session 后端
+  DDM_SCREENSHOT_POWER      启动时展开电源菜单
+  DDM_SCREENSHOT_SESSION    启动时展开会话菜单
+  DDM_SCREENSHOT_CONFIRM    启动时显示关机确认弹窗
+  DDM_SCREENSHOT_LOCK=<分钟> 启动时显示全局锁定遮罩
+  DDM_SCREENSHOT_DELAY_MS   截图前等待毫秒数（默认 600）
+
+配置文件:
+  /etc/desider/desider-display-manager.conf  BACKGROUND=<壁纸路径>
+  /etc/desider/weston.ini                    greeter 合成器配置
+  /var/lib/desider/.config/desider/display-manager.conf  uid_min/uid_max
