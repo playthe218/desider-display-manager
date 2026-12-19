@@ -711,8 +711,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 if remaining > 0 {
                     let minutes = (remaining + 59) / 60;
                     detail.set_label(&format!("请 {minutes} 分钟后再试"));
+                    detail.set_visible(true);
                 } else {
                     detail.set_label("");
+                    detail.set_visible(false);
                 }
             } else {
                 stack.set_visible_child_name("password");
