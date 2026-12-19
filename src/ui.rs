@@ -1741,10 +1741,6 @@ fn fill_manual_page(page: &gtk::Box) {
         page.remove(&child);
     }
     page.append(&crate::picker::silhouette_avatar(168, "ddm-avatar", 84));
-    page.append(&spacer(14));
-    // Keep the same height as an account page (which has a 22 px name label)
-    // so switching to manual entry does not shift the login form.
-    page.append(&spacer(22));
 }
 
 /// Empty fixed-height spacer used to balance the centred login block.
