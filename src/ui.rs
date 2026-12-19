@@ -223,13 +223,20 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     username_entry.set_placeholder_text(Some("输入用户名"));
     username_entry.set_width_request(200);
 
-    let username_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    username_row.set_halign(gtk::Align::Center);
-    username_row.append(&spacer_w(42));
-    username_row.append(&username_entry);
-    username_row.append(&spacer_w(10));
-    username_row.append(&spacer_w(36));
-    username_row.set_visible(manual_login);
+    // The user name entry lives in the account page's name slot (overlaid on
+    // the avatar stack) rather than above the password field.  That keeps the
+    // avatar and password at exactly the same place in both modes; switching
+    // accounts only crossfades the avatar/name.
+    let username_holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    username_holder.set_halign(gtk::Align::Center);
+    username_holder.set_valign(gtk::Align::End);
+    username_holder.append(&username_entry);
+    username_holder.set_visible(manual_login);
+
+    let account_overlay = gtk::Overlay::new();
+    account_overlay.set_overflow(gtk::Overflow::Visible);
+    account_overlay.set_child(Some(&account_stack));
+    account_overlay.add_overlay(&username_holder);
 
     let password = gtk::PasswordEntry::new();
     password.add_css_class("ddm-password");
@@ -432,7 +439,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     {
         let row = field_row.clone();
-        let user_row = username_row.clone();
+        let user_row = username_holder.clone();
         let user_entry_c = username_entry.clone();
         let password_c = password.clone();
         let status_c = status.clone();
@@ -681,13 +688,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     locked_row.append(&locked_title);
     locked_row.append(&locked_detail);
 
-    let password_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    password_page.append(&username_row);
-    password_page.append(&field_row);
-
     let field_stack = gtk::Stack::new();
     field_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    field_stack.add_named(&password_page, Some("password"));
+    field_stack.add_named(&field_row, Some("password"));
     field_stack.add_named(&locked_row, Some("locked"));
 
     field_stack.set_visible_child_name("password");
@@ -751,7 +754,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let password = password.clone();
         let status = status.clone();
         let stack = field_stack.clone();
-        let username_row = username_row.clone();
+        let username_holder = username_holder.clone();
         let username_entry = username_entry.clone();
         let manual_mode = manual_mode.clone();
         Rc::new(move |index| {
@@ -770,12 +773,12 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 };
             if manual {
                 manual_mode.set(true);
-                username_row.set_visible(true);
+                username_holder.set_visible(true);
                 username_entry.set_text("");
                 fill_manual_page(target_page);
             } else {
                 manual_mode.set(false);
-                username_row.set_visible(false);
+                username_holder.set_visible(false);
                 username_entry.set_text("");
                 fill_account_page(target_page, &users[index]);
             }
@@ -805,7 +808,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     centre.set_halign(gtk::Align::Center);
     centre.set_valign(gtk::Align::Center);
     centre.append(&spacer(40));
-    centre.append(&account_stack);
+    centre.append(&account_overlay);
     centre.append(&spacer(16));
     centre.append(&field_stack);
     centre.append(&spacer(18));
@@ -1730,7 +1733,9 @@ fn fill_account_page(page: &gtk::Box, user: &desider::users::User) {
 
     let name = gtk::Label::new(Some(&user.real_name));
     name.add_css_class("ddm-user");
-    name.set_size_request(-1, 22);
+    // Same 36 px slot as the user name entry on the manual page, so the
+    // password field stays put when switching accounts.
+    name.set_size_request(-1, 36);
     name.set_halign(gtk::Align::Center);
     page.append(&name);
 }
@@ -1741,6 +1746,8 @@ fn fill_manual_page(page: &gtk::Box) {
         page.remove(&child);
     }
     page.append(&crate::picker::silhouette_avatar(168, "ddm-avatar", 84));
+    page.append(&spacer(14));
+    page.append(&spacer(36));
 }
 
 /// Empty fixed-height spacer used to balance the centred login block.
