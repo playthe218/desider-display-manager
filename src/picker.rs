@@ -22,7 +22,7 @@ const STEP_EASING: f64 = 0.28;
 const POSITION_EASING: f64 = 0.30;
 
 /// Tooltip for the manual entry ("other user") chip.
-const MANUAL_TOOLTIP: &str = "其他用户（输入用户名和密码）";
+const MANUAL_TOOLTIP: &str = "其它";
 
 pub struct AvatarPicker {
     pub root: gtk::Box,
