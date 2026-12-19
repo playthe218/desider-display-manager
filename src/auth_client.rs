@@ -7,15 +7,15 @@
 use zbus::blocking::Connection;
 use zbus::proxy;
 
-const BUS_NAME: &str = "org.desider.DisplayManager";
-const OBJECT_PATH: &str = "/org/desider/DisplayManager";
-const INTERFACE: &str = "org.desider.DisplayManager";
+const BUS_NAME: &str = "io.github.playthe218.DisplayManager";
+const OBJECT_PATH: &str = "/io/github/playthe218/DisplayManager";
+const INTERFACE: &str = "io.github.playthe218.DisplayManager";
 
 /// Signals the daemon sends to the greeter.
 #[proxy(
-    interface = "org.desider.DisplayManager",
-    default_service = "org.desider.DisplayManager",
-    default_path = "/org/desider/DisplayManager"
+    interface = "io.github.playthe218.DisplayManager",
+    default_service = "io.github.playthe218.DisplayManager",
+    default_path = "/io/github/playthe218/DisplayManager"
 )]
 trait WakeSignals {
     #[zbus(signal)]

@@ -201,7 +201,7 @@ fn reset_security_failures() {
     state.locked = None;
 }
 
-#[interface(name = "org.desider.DisplayManager")]
+#[interface(name = "io.github.playthe218.DisplayManager")]
 impl DisplayManager {
     /// Verify `user`/`password` against PAM.  Returns `(ok, message)`.
     #[zbus(name = "Authenticate")]
@@ -642,7 +642,7 @@ fn wake_greeter(reason: &str) {
     };
     let Ok(interface) = connection
         .object_server()
-        .interface::<_, DisplayManager>("/org/desider/DisplayManager")
+        .interface::<_, DisplayManager>("/io/github/playthe218/DisplayManager")
     else {
         eprintln!("ddm: cannot emit GreeterWake: interface unavailable");
         return;
@@ -834,23 +834,23 @@ pub fn run_display_manager(session_bus: bool) {
 
     connection
         .object_server()
-        .at("/org/desider/DisplayManager", DisplayManager)
+        .at("/io/github/playthe218/DisplayManager", DisplayManager)
         .unwrap_or_else(|err| {
             eprintln!("ddm: cannot export interface: {err}");
             std::process::exit(1);
         });
 
     connection
-        .request_name("org.desider.DisplayManager")
+        .request_name("io.github.playthe218.DisplayManager")
         .unwrap_or_else(|err| {
-            eprintln!("ddm: cannot own org.desider.DisplayManager: {err}");
+            eprintln!("ddm: cannot own io.github.playthe218.DisplayManager: {err}");
             std::process::exit(1);
         });
 
     let _ = daemon_connection().set(connection.clone());
 
     eprintln!(
-        "ddm: serving on {} bus as org.desider.DisplayManager",
+        "ddm: serving on {} bus as io.github.playthe218.DisplayManager",
         if session_bus { "session" } else { "system" }
     );
 
