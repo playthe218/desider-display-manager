@@ -271,13 +271,21 @@ impl DisplayManager {
         // The D-Bus reply never contains the password; wipe the owned copy on
         // every return path (Zeroizing's Drop).
         let password = Zeroizing::new(password);
-        if let Err(message) = account_allowed(&user) {
-            eprintln!("ddmd: rejected login for {user}: {message}");
-            return (false, message);
-        }
         let _guard = auth_gate().lock().unwrap_or_else(|e| e.into_inner());
         if let (true, remaining, _) = security_lock_info() {
             return (false, format!("locked:{remaining}"));
+        }
+        if let Err(message) = account_allowed(&user) {
+            // Never reject an unknown or disallowed name before doing a full
+            // password verification: an immediate error would let an attacker
+            // enumerate accounts by response time.  Authenticate the supplied
+            // password against the `nobody` account as a decoy so both paths
+            // spend the same PAM/hash time, then return the same generic
+            // failure as a wrong password.
+            let _ = desider::auth::authenticate("nobody", password.as_str());
+            eprintln!("ddmd: rejected login for {user}: {message}");
+            note_failed_authentication();
+            return (false, "authentication failed".into());
         }
 
         match desider::auth::authenticate(&user, password.as_str()) {
