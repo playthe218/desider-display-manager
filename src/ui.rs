@@ -11,6 +11,7 @@ use desider::backdrop::BlurredBackdrop;
 use desider::dialog::{conceal_when_hidden, hide_modal, show_modal};
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
+use crate::i18n::{self, Key};
 use std::cell::Cell;
 use std::fs;
 use std::rc::Rc;
@@ -101,9 +102,9 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         badge_row.set_margin_top(10);
         badge_row.set_margin_end(14);
 
-        let badge = gtk::Label::new(Some("测试模式"));
+        let badge = gtk::Label::new(Some(i18n::t(Key::TestMode)));
         badge.add_css_class("ddm-badge");
-        badge.set_tooltip_text(Some("Desider 不会对您的设备作任何改变"));
+        badge.set_tooltip_text(Some(i18n::t(Key::TestModeTooltip)));
         badge_row.append(&badge);
         root.append(&badge_row);
     }
@@ -183,7 +184,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let current_user = users.get(default_index).cloned().unwrap_or(desider::users::User {
         uid: 0,
         name: "desider".into(),
-        real_name: "Desider 用户".into(),
+        real_name: i18n::t(Key::DefaultUserName).into(),
         icon: None,
         locked: false,
     });
@@ -235,7 +236,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // ── Password + round check button ──
     let username_entry = gtk::Entry::new();
     username_entry.add_css_class("ddm-password");
-    username_entry.set_placeholder_text(Some("输入用户名"));
+    username_entry.set_placeholder_text(Some(i18n::t(Key::UsernamePlaceholder)));
     username_entry.set_width_request(200);
 
     // The user name entry lives in the account page's name slot (overlaid on
@@ -259,7 +260,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     let password = gtk::PasswordEntry::new();
     password.add_css_class("ddm-password");
-    password.set_placeholder_text(Some("输入密码"));
+    password.set_placeholder_text(Some(i18n::t(Key::PasswordPlaceholder)));
     password.set_width_request(200);
     // The warning text below replaces GTK's own Caps Lock icon; make the
     // hidden icon inert so its English tooltip never appears.
@@ -271,7 +272,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let login_btn = gtk::Button::new();
     login_btn.add_css_class("ddm-check");
     login_btn.set_focus_on_click(false);
-    login_btn.set_tooltip_text(Some("登录"));
+    login_btn.set_tooltip_text(Some(i18n::t(Key::Login)));
     let check_icon = gtk::Image::from_icon_name("object-select-symbolic");
     check_icon.set_pixel_size(14);
     login_btn.set_child(Some(&check_icon));
@@ -299,7 +300,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let lockout_active = Rc::new(Cell::new(false));
     let lockout_until: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
 
-    let lockout_title = gtk::Label::new(Some("不可用"));
+    let lockout_title = gtk::Label::new(Some(i18n::t(Key::Unavailable)));
     lockout_title.add_css_class("ddm-lockout-title");
     lockout_title.set_halign(gtk::Align::Center);
     let lockout_detail = gtk::Label::new(None);
@@ -532,7 +533,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                         if mode == Mode::Test {
                             auth_t.set(false);
                             status_t.add_css_class("ddm-ok");
-                            status_t.set_label("验证通过 · 测试模式不启动会话");
+                            status_t.set_label(i18n::t(Key::TestVerified));
                             status_t.set_visible(true);
                             return gtk::glib::ControlFlow::Break;
                         }
@@ -569,7 +570,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                                         auth_poll.set(false);
                                         status_poll.remove_css_class("ddm-ok");
                                         status_poll.add_css_class("ddm-error");
-                                        status_poll.set_label(&format!("会话启动失败：{err}"));
+                                        status_poll.set_label(&i18n::session_start_failed(
+                                            i18n::current_lang(),
+                                            &err,
+                                        ));
                                         status_poll.set_visible(true);
                                         gtk::glib::ControlFlow::Break
                                     }
@@ -578,7 +582,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                                             auth_poll.set(false);
                                             status_poll.remove_css_class("ddm-ok");
                                             status_poll.add_css_class("ddm-error");
-                                            status_poll.set_label("会话启动超时");
+                                            status_poll.set_label(i18n::t(Key::SessionStartTimeout));
                                             status_poll.set_visible(true);
                                             return gtk::glib::ControlFlow::Break;
                                         }
@@ -656,7 +660,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     // Caps Lock warning shares the status slot; it yields to real login
     // messages and reappears when they are cleared.
-    let caps_warning = gtk::Label::new(Some("大写锁定已开启"));
+    let caps_warning = gtk::Label::new(Some(i18n::t(Key::CapsLockOn)));
     caps_warning.add_css_class("ddm-caps-warning");
     caps_warning.set_halign(gtk::Align::Center);
     caps_warning.set_valign(gtk::Align::Center);
@@ -698,7 +702,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // Locked account: hide the password field and the check, showing a
     // same-sized notice instead so the layout does not move.
     let locked_inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let locked_title = gtk::Label::new(Some("不可用"));
+    let locked_title = gtk::Label::new(Some(i18n::t(Key::Unavailable)));
     locked_title.add_css_class("ddm-locked-title");
     let locked_detail = gtk::Label::new(None);
     locked_detail.add_css_class("ddm-locked-detail");
@@ -724,10 +728,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         Rc::new(move |locked, remaining| {
             if locked {
                 stack.set_visible_child_name("locked");
-                title.set_label("不可用");
+                title.set_label(i18n::t(Key::Unavailable));
                 if remaining > 0 {
                     let minutes = (remaining + 59) / 60;
-                    detail.set_label(&format!("请 {minutes} 分钟后再试"));
+                    detail.set_label(&i18n::retry_minutes(i18n::current_lang(), minutes));
                     detail.set_visible(true);
                 } else {
                     detail.set_label("");
@@ -878,7 +882,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let session_button = gtk::Button::with_label(&current_session);
     session_button.add_css_class("ddm-session-button");
     session_button.set_focus_on_click(false);
-    session_button.set_tooltip_text(Some("选择会话"));
+    session_button.set_tooltip_text(Some(i18n::t(Key::SelectSession)));
 
     let session_menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
     session_menu.add_css_class("ddm-menu-panel");
@@ -957,58 +961,56 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // Shutting down or rebooting would throw away their unsaved work, so
     // those two ask first; suspend does not.
     let confirm_dialog = desider::dialog::ConfirmDialog::new();
-    confirm_dialog.set_confirm_label("继续");
+    confirm_dialog.set_cancel_label(i18n::t(Key::Cancel));
+    confirm_dialog.set_confirm_label(i18n::t(Key::Continue));
     confirm_dialog.set_confirm_danger(true);
 
-    let pending_power: Rc<std::cell::RefCell<Option<(crate::auth_client::PowerAction, String)>>> =
-        Rc::new(std::cell::RefCell::new(None));
+    let pending_power: Rc<
+        std::cell::RefCell<Option<crate::auth_client::PowerAction>>,
+    > = Rc::new(std::cell::RefCell::new(None));
 
-    let run_power: Rc<dyn Fn(crate::auth_client::PowerAction, String)> = {
+    let run_power: Rc<dyn Fn(crate::auth_client::PowerAction)> = {
         let toast = show_toast.clone();
-        Rc::new(move |action, label| {
+        Rc::new(move |action| {
             let toast = toast.clone();
             spawn_async(
                 move || crate::auth_client::power(action),
                 move |result: Result<(), String>| {
                     if let Err(err) = result {
-                        eprintln!("ddm: power action {label} failed: {err}");
-                        toast(format!("{label}失败：{err}"));
+                        eprintln!("ddm: power action {action:?} failed: {err}");
+                        toast(i18n::power_failed(i18n::current_lang(), action, &err));
                     }
                 },
             );
         })
     };
 
-    let ask_power: Rc<dyn Fn(crate::auth_client::PowerAction, String)> = {
+    let ask_power: Rc<dyn Fn(crate::auth_client::PowerAction)> = {
         let run_power = run_power.clone();
         let toast = show_toast.clone();
         let dialog = confirm_dialog.clone();
         let pending = pending_power.clone();
-        Rc::new(move |action, label| {
+        Rc::new(move |action| {
             if mode == Mode::Test {
-                toast("在测试模式下不会继续".into());
+                toast(i18n::t(Key::TestPowerBlocked).into());
                 return;
             }
 
             let run_power = run_power.clone();
             let dialog = dialog.clone();
             let pending = pending.clone();
-            let label_for_dialog = label.clone();
 
             spawn_async(
                 crate::auth_client::logged_in_users,
                 move |users: Option<Vec<String>>| {
                     let users = users.unwrap_or_default();
                     if users.is_empty() {
-                        run_power(action, label_for_dialog);
+                        run_power(action);
                         return;
                     }
 
-                    *pending.borrow_mut() = Some((action, label_for_dialog.clone()));
-                    dialog.show(&format!(
-                        "已有用户登录，如果现在{label_for_dialog}，他们将\n\
-                         丢失未保存的数据。即使这样也要继续吗？"
-                    ));
+                    *pending.borrow_mut() = Some(action);
+                    dialog.show(&i18n::power_confirm(i18n::current_lang(), action));
                 },
             );
         })
@@ -1024,8 +1026,8 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let pending = pending_power.clone();
         let run_power = run_power.clone();
         confirm_dialog.connect_confirmed(move || {
-            if let Some((action, label)) = pending.borrow_mut().take() {
-                run_power(action, label);
+            if let Some(action) = pending.borrow_mut().take() {
+                run_power(action);
             }
         });
     }
@@ -1119,9 +1121,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         session_revealer.set_reveal_child(true);
     }
     if std::env::var_os("DDM_SCREENSHOT_CONFIRM").is_some() {
-        confirm_dialog.show(
-            "已有用户登录，如果现在关机，他们将\n丢失未保存的数据。即使这样也要继续吗？",
-        );
+        confirm_dialog.show(&i18n::power_confirm(
+            i18n::current_lang(),
+            crate::auth_client::PowerAction::Shutdown,
+        ));
     }
     if let Ok(minutes) = std::env::var("DDM_SCREENSHOT_LOCK") {
         let minutes = minutes.parse::<u64>().unwrap_or(1).max(1);
@@ -1365,7 +1368,7 @@ fn position_bottom_menus(
 
 /// Circular power button that toggles a small in-window menu above it.
 fn build_power_menu(
-    ask: Rc<dyn Fn(crate::auth_client::PowerAction, String)>,
+    ask: Rc<dyn Fn(crate::auth_client::PowerAction)>,
 ) -> (gtk::Button, gtk::Revealer) {
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
     menu.add_css_class("ddm-menu-panel");
@@ -1380,24 +1383,20 @@ fn build_power_menu(
     revealer.set_reveal_child(false);
     revealer.set_can_target(true);
 
-    for label in ["关机", "重启", "挂起"] {
-        let item = gtk::Button::with_label(label);
+    for action in [
+        crate::auth_client::PowerAction::Shutdown,
+        crate::auth_client::PowerAction::Reboot,
+        crate::auth_client::PowerAction::Suspend,
+    ] {
+        let item = gtk::Button::with_label(i18n::power_label(i18n::current_lang(), action));
         item.add_css_class("ddm-menu-item");
         item.set_focus_on_click(false);
 
         let ask = ask.clone();
         let rev = revealer.clone();
-        let action = match label {
-            "关机" => Some(crate::auth_client::PowerAction::Shutdown),
-            "重启" => Some(crate::auth_client::PowerAction::Reboot),
-            "挂起" => Some(crate::auth_client::PowerAction::Suspend),
-            _ => None,
-        };
         item.connect_clicked(move |_| {
             rev.set_reveal_child(false);
-            if let Some(action) = action {
-                ask(action, label.to_string());
-            }
+            ask(action);
         });
 
         menu.append(&item);
@@ -1453,13 +1452,12 @@ fn update_system_status(
 }
 
 fn battery_tooltip(battery: desider::battery::Battery) -> String {
-    if battery.charging {
-        format!("电池 {}% · 充电中", battery.percent)
-    } else if battery.plugged {
-        format!("电池 {}% · 已接通电源", battery.percent)
-    } else {
-        format!("电池 {}%", battery.percent)
-    }
+    i18n::battery_tooltip(
+        i18n::current_lang(),
+        battery.percent,
+        battery.charging,
+        battery.plugged,
+    )
 }
 
 fn battery_icon_name(battery: desider::battery::Battery) -> String {
@@ -1876,23 +1874,18 @@ fn refresh_clock(clock: &gtk::Label) {
 /// Show an overlay revealer, starting its fade-in.
 /// Text shown under "不可用" for a lockout of `total_secs`.
 fn lockout_message(total_secs: u64) -> String {
-    if total_secs >= 3600 {
-        "请 1 小时后再试".into()
-    } else {
-        let minutes = total_secs.div_ceil(60).max(1);
-        format!("请 {minutes} 分钟后再试")
-    }
+    i18n::lockout_message(i18n::current_lang(), total_secs)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::lockout_message;
+    use crate::i18n::{self, Lang};
 
     #[test]
     fn lockout_messages() {
-        assert_eq!(lockout_message(60), "请 1 分钟后再试");
-        assert_eq!(lockout_message(300), "请 5 分钟后再试");
-        assert_eq!(lockout_message(900), "请 15 分钟后再试");
-        assert_eq!(lockout_message(3600), "请 1 小时后再试");
+        assert_eq!(i18n::lockout_message(Lang::Zh, 60), "请 1 分钟后再试");
+        assert_eq!(i18n::lockout_message(Lang::En, 60), "Try again in 1 minute");
+        assert_eq!(i18n::lockout_message(Lang::Zh, 3600), "请 1 小时后再试");
+        assert_eq!(i18n::lockout_message(Lang::En, 3600), "Try again in 1 hour");
     }
 }
