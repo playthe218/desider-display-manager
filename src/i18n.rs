@@ -191,6 +191,17 @@ pub fn session_start_failed(lang: Lang, error: &str) -> String {
     }
 }
 
+const HELP_EN: &str = include_str!("../resources/help_en.txt");
+const HELP_ZH: &str = include_str!("../resources/help_zh.txt");
+
+pub fn help_text(version: &str) -> String {
+    let template = match current_lang() {
+        Lang::Zh => HELP_ZH,
+        Lang::En => HELP_EN,
+    };
+    template.replace("{version}", version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +248,7 @@ mod tests {
             battery_tooltip(Lang::En, 80, true, true),
             "Battery 80% · Charging"
         );
+        assert!(HELP_EN.contains("Usage:"));
+        assert!(HELP_ZH.contains("用法:"));
     }
 }
