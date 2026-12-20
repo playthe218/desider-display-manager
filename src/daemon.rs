@@ -22,6 +22,10 @@ use crate::vt;
 const GREETER_USER: &str = "desider";
 /// VT the greeter lives on; user sessions start at tty2.
 const GREETER_TTY: &str = "tty1";
+/// Upper bound for a password passed to the root session helper via stdin.
+const MAX_SESSION_PASSWORD: usize = 4096;
+/// Safe fallback PATH for a session when PAM does not provide one.
+const SESSION_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Start the greeter anyway after this many consecutive logind query failures.
 const GREETER_WAIT_FAILURE_LIMIT: u32 = 5;
 static GREETER_WAIT_FAILURES: AtomicU32 = AtomicU32::new(0);
@@ -581,6 +585,9 @@ impl DisplayManager {
 }
 
 fn power_action(method: &str) -> (bool, String) {
+    if let (true, remaining, _) = security_lock_info() {
+        return (false, format!("system is locked for {remaining}s"));
+    }
     let result = Connection::system()
         .and_then(|connection| {
             connection.call_method(
@@ -1252,14 +1259,14 @@ fn greeter_should_wait() -> bool {
 /// exec weston with the greeter inside it.
 pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     let pam_tty = format!("/dev/{}", tty.trim_start_matches("/dev/"));
-    let (pam, environment) = desider::auth::open_session("desider-greeter", user, &pam_tty)
+    let (pam, mut session_env) = desider::auth::open_session("desider-greeter", user, &pam_tty)
         .map_err(|err| err.to_string())?;
-    apply_environment(&environment);
-    std::env::set_var("XDG_SESSION_TYPE", "wayland");
-    std::env::set_var("XDG_SESSION_CLASS", "greeter");
-    std::env::set_var("XDG_CURRENT_DESKTOP", "Desider");
-    std::env::set_var("XDG_SESSION_DESKTOP", "Desider");
-    prepare_vt_environment(tty);
+    set_env_entry(&mut session_env, "XDG_SESSION_TYPE", "wayland");
+    set_env_entry(&mut session_env, "XDG_SESSION_CLASS", "greeter");
+    set_env_entry(&mut session_env, "XDG_CURRENT_DESKTOP", "Desider");
+    set_env_entry(&mut session_env, "XDG_SESSION_DESKTOP", "Desider");
+    prepare_session_environment(&mut session_env, tty);
+    apply_environment(&session_env);
 
     stop_getty(tty);
     activate_own_session(user, tty);
@@ -1272,25 +1279,26 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
         "/usr/bin/desider-display-manager",
         "--greeter",
     ]);
-    let result = run_session_child(user, command);
+    let result = run_session_child(user, command, &session_env);
     drop(pam);
     finish_session(result, "greeter session")
 }
 
 /// Child mode: open a user PAM session and exec the selected session.
 pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
-    // The daemon passes the session's desktop identity; fall back to the old
-    // Desider defaults if the helper was invoked without it.
-    let session_kind = match std::env::var("DDM_SESSION_TYPE").ok().as_deref() {
-        Some("x11") => desider::sessions::SessionKind::X11,
-        _ => desider::sessions::SessionKind::Wayland,
+    // Re-validate the exec command against the installed system session
+    // definitions instead of trusting argv/env from the caller.
+    let raw_exec = exec.trim();
+    if desider::sessions::strip_desktop_codes(raw_exec).is_empty() {
+        return Err("no session command".into());
+    }
+    let Some(session) = desider::sessions::find_by_exec(raw_exec) else {
+        return Err("session command is not in system session definitions".into());
     };
-    let desktop_id = std::env::var("DDM_SESSION_DESKTOP")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let desktop_names = std::env::var("DDM_SESSION_NAMES")
-        .ok()
-        .filter(|value| !value.is_empty());
+    let session_kind = session.kind;
+    let desktop_names = session.current_desktop();
+    let exec = session.cleaned_exec();
+    let desktop_id = session.id;
     for name in ["DDM_SESSION_DESKTOP", "DDM_SESSION_NAMES", "DDM_SESSION_TYPE"] {
         std::env::remove_var(name);
     }
@@ -1301,16 +1309,33 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     // Read optional password passed via stdin pipe for keyring unlock.  It is
     // zeroized as soon as PAM has consumed it, before this helper waits for
     // the session to end.
-    let (pam, environment) = {
-        let mut pw_buf = Zeroizing::new(String::new());
+    let (pam, mut session_env) = {
+        let mut pw_buf = Zeroizing::new(vec![0u8; MAX_SESSION_PASSWORD + 1]);
+        let mut len = 0usize;
         {
             use std::io::Read;
-            let _ = std::io::stdin().read_to_string(&mut *pw_buf);
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                match stdin.read(&mut pw_buf[len..]) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        len += read;
+                        if len > MAX_SESSION_PASSWORD {
+                            return Err("session password too long".into());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("cannot read session password: {err}")),
+                }
+            }
         }
-        let password = if pw_buf.is_empty() {
+        let password = if len == 0 {
             None
         } else {
-            Some(pw_buf.as_str())
+            Some(
+                std::str::from_utf8(&pw_buf[..len])
+                    .map_err(|_| "invalid session password".to_string())?,
+            )
         };
         desider::auth::open_session_with_password(
             session_kind.pam_service(),
@@ -1320,18 +1345,12 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
         )
         .map_err(|err| err.to_string())?
     };
-    apply_environment(&environment);
-    std::env::set_var("XDG_SESSION_TYPE", session_kind.xdg_type());
-    std::env::set_var("XDG_SESSION_CLASS", "user");
-    std::env::set_var(
-        "XDG_CURRENT_DESKTOP",
-        desktop_names.unwrap_or_else(|| "Desider".to_string()),
-    );
-    std::env::set_var(
-        "XDG_SESSION_DESKTOP",
-        desktop_id.unwrap_or_else(|| "Desider".to_string()),
-    );
-    prepare_vt_environment(tty);
+    set_env_entry(&mut session_env, "XDG_SESSION_TYPE", session_kind.xdg_type());
+    set_env_entry(&mut session_env, "XDG_SESSION_CLASS", "user");
+    set_env_entry(&mut session_env, "XDG_CURRENT_DESKTOP", &desktop_names);
+    set_env_entry(&mut session_env, "XDG_SESSION_DESKTOP", &desktop_id);
+    prepare_session_environment(&mut session_env, tty);
+    apply_environment(&session_env);
 
     stop_getty(tty);
     activate_own_session(user, tty);
@@ -1339,8 +1358,8 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     stop_getty(tty);
 
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(exec);
-    let result = run_session_child(user, command);
+    command.arg("-c").arg(&exec);
+    let result = run_session_child(user, command, &session_env);
     drop(pam);
     finish_session(result, "session")
 }
@@ -1376,6 +1395,7 @@ fn finish_session(
 fn run_session_child(
     user: &str,
     mut command: Command,
+    environment: &[String],
 ) -> Result<std::process::ExitStatus, String> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -1401,6 +1421,7 @@ fn run_session_child(
             eprintln!("ddm: cannot switch to {user}: {err}");
             unsafe { libc::_exit(127) };
         }
+        apply_environment(environment);
         let err = command.exec();
         eprintln!("ddm: session exec failed: {err}");
         unsafe { libc::_exit(127) };
@@ -1457,14 +1478,37 @@ fn install_signal_forwarding() {
     }
 }
 
-fn prepare_vt_environment(tty: &str) {
-    if let Some(number) = vt::vtnr(tty) {
-        if std::env::var_os("XDG_VTNR").is_none() {
-            std::env::set_var("XDG_VTNR", number.to_string());
+fn env_has(entries: &[String], key: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.split_once('=').map_or(false, |(name, _)| name == key))
+}
+
+fn set_env_entry(entries: &mut Vec<String>, key: &str, value: &str) {
+    entries.retain(|entry| entry.split_once('=').map_or(true, |(name, _)| name != key));
+    entries.push(format!("{key}={value}"));
+}
+
+fn prepare_session_environment(entries: &mut Vec<String>, tty: &str) {
+    if !env_has(entries, "PATH") {
+        set_env_entry(entries, "PATH", SESSION_PATH);
+    }
+    // The session stack has no pam_env; keep the daemon's locale/timezone
+    // unless PAM already supplied one.
+    for (key, value) in std::env::vars() {
+        if (key == "LANG" || key == "LANGUAGE" || key == "TZ" || key.starts_with("LC_"))
+            && !env_has(entries, &key)
+        {
+            entries.push(format!("{key}={value}"));
         }
     }
-    if std::env::var_os("XDG_SEAT").is_none() {
-        std::env::set_var("XDG_SEAT", "seat0");
+    if !env_has(entries, "XDG_VTNR") {
+        if let Some(number) = vt::vtnr(tty) {
+            set_env_entry(entries, "XDG_VTNR", &number.to_string());
+        }
+    }
+    if !env_has(entries, "XDG_SEAT") {
+        set_env_entry(entries, "XDG_SEAT", "seat0");
     }
 }
 
