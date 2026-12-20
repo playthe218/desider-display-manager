@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zbus::blocking::Connection;
 use zbus::interface;
@@ -26,6 +26,7 @@ const GREETER_TTY: &str = "tty1";
 const GREETER_WAIT_FAILURE_LIMIT: u32 = 5;
 static GREETER_WAIT_FAILURES: AtomicU32 = AtomicU32::new(0);
 static FORWARD_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct DisplayManager;
 
@@ -141,6 +142,183 @@ fn security_state() -> &'static Mutex<SecurityState> {
     STATE.get_or_init(|| Mutex::new(SecurityState::default()))
 }
 
+const SECURITY_STATE_FILE: &str = "/var/lib/desider-display-manager/security-state";
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(Default)]
+struct PersistedSecurity {
+    failures: u32,
+    last_failure: u64,
+    locked_until: u64,
+    lock_total: u64,
+}
+
+fn parse_security_state(text: &str) -> PersistedSecurity {
+    let mut persisted = PersistedSecurity::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "failures" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.failures = parsed;
+                }
+            }
+            "last_failure" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.last_failure = parsed;
+                }
+            }
+            "locked_until" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.locked_until = parsed;
+                }
+            }
+            "lock_total" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.lock_total = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    persisted
+}
+
+/// Persist the failure counter and active lockout so a daemon restart or
+/// reboot cannot clear the lockout state.
+fn persist_security_state() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let now_instant = Instant::now();
+    let now_system = SystemTime::now();
+    let (failures, last_failure, locked_until, lock_total) = {
+        let state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        let last_failure = state
+            .last_failure
+            .map(|time| {
+                let elapsed = now_instant.saturating_duration_since(time);
+                unix_secs(now_system.checked_sub(elapsed).unwrap_or(UNIX_EPOCH))
+            })
+            .unwrap_or(0);
+        let (locked_until, lock_total) = match state.locked {
+            Some(window) if window.until > now_instant => {
+                let remaining = window.until - now_instant;
+                (unix_secs(now_system + remaining), window.total.as_secs())
+            }
+            _ => (0, 0),
+        };
+        (state.failures, last_failure, locked_until, lock_total)
+    };
+
+    let content = format!(
+        "failures={failures}\nlast_failure={last_failure}\n\
+         locked_until={locked_until}\nlock_total={lock_total}\n"
+    );
+    let dir = std::path::Path::new(LAST_LOGIN_DIR);
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("ddm: cannot create {LAST_LOGIN_DIR}: {err}");
+        return;
+    }
+    let tmp = dir.join("security-state.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        drop(file);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, SECURITY_STATE_FILE)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("ddm: cannot save security state: {err}");
+    }
+}
+
+/// Restore the persisted lockout after startup.  If a lockout is still
+/// active, keep VT switching locked; otherwise clear a stale kernel lock.
+fn restore_security_state() {
+    let now_system = SystemTime::now();
+    let now_instant = Instant::now();
+    let now_epoch = unix_secs(now_system);
+    let persisted = std::fs::read_to_string(SECURITY_STATE_FILE)
+        .map(|text| parse_security_state(&text))
+        .unwrap_or_default();
+
+    let mut state = SecurityState::default();
+    let mut last_recent = false;
+    if persisted.last_failure != 0 && now_epoch >= persisted.last_failure {
+        let elapsed = now_epoch - persisted.last_failure;
+        if elapsed < FAILURE_DECAY.as_secs() {
+            state.failures = persisted.failures;
+            state.last_failure =
+                Some(now_instant.checked_sub(Duration::from_secs(elapsed)).unwrap_or(now_instant));
+            last_recent = true;
+        }
+    }
+    if persisted.locked_until > now_epoch {
+        let remaining = Duration::from_secs(persisted.locked_until - now_epoch);
+        let total = if persisted.lock_total > 0 {
+            Duration::from_secs(persisted.lock_total)
+        } else {
+            remaining
+        };
+        state.locked = Some(LockWindow {
+            until: now_instant + remaining,
+            total,
+        });
+        if !last_recent {
+            state.failures = persisted.failures;
+        }
+    }
+
+    let locked_remaining = {
+        let mut guard = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = state;
+        guard
+            .locked
+            .filter(|window| window.until > Instant::now())
+            .map(|window| window.until.saturating_duration_since(Instant::now()))
+    };
+    if let Some(remaining) = locked_remaining {
+        let blocked = vt::lock_switching();
+        eprintln!(
+            "ddm: restoring security lockout ({}s remaining); VT switching {}",
+            remaining.as_secs(),
+            if blocked { "blocked" } else { "NOT blocked" }
+        );
+        schedule_lock_expiry(remaining);
+    } else {
+        let unlocked = vt::unlock_switching();
+        if unlocked {
+            eprintln!("ddm: cleared stale VT switching lock");
+        }
+    }
+    persist_security_state();
+}
+
+fn schedule_lock_expiry(duration: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        expire_security_lock();
+    });
+}
+
 /// Lockout duration for the n-th failed password attempt (all users share the
 /// counter): 5 → 1 min, 6 → 5 min, 7 → 15 min, 8+ → 1 hour.
 fn lockout_duration(failures: u32) -> Option<Duration> {
@@ -195,6 +373,7 @@ fn note_failed_authentication() {
         (state.failures, duration)
     };
 
+    persist_security_state();
     let Some(duration) = duration else {
         eprintln!("ddm: failed password ({failures} total) — not locked out yet");
         return;
@@ -208,10 +387,7 @@ fn note_failed_authentication() {
     );
 
     // The daemon owns the lock: unlock even if the greeter goes away.
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        expire_security_lock();
-    });
+    schedule_lock_expiry(duration);
 }
 
 fn expire_security_lock() {
@@ -233,6 +409,7 @@ fn expire_security_lock() {
     }
 
     let unlocked = vt::unlock_switching();
+    persist_security_state();
     eprintln!(
         "ddm: security lockout ended; VT switching {}",
         if unlocked { "unblocked" } else { "could not be unblocked" }
@@ -303,14 +480,20 @@ impl DisplayManager {
                     }
                 }
             }
-            Err(desider::auth::AuthError::Failed(message)) => {
-                eprintln!("ddmd: authentication failed for {user}: {message}");
-                note_failed_authentication();
-                (false, message)
-            }
             Err(err) => {
-                eprintln!("ddmd: authentication error for {user}: {err}");
-                (false, err.to_string())
+                match &err {
+                    desider::auth::AuthError::Failed(message) => {
+                        eprintln!("ddmd: authentication failed for {user}: {message}");
+                    }
+                    desider::auth::AuthError::Account(message) => {
+                        eprintln!("ddmd: account check failed for {user}: {message}");
+                    }
+                    _ => eprintln!("ddmd: authentication error for {user}: {err}"),
+                }
+                note_failed_authentication();
+                // Keep the externally visible message identical for unknown
+                // and existing accounts so it cannot be used for enumeration.
+                (false, "authentication failed".into())
             }
         }
     }
@@ -884,12 +1067,14 @@ fn try_autologin() {
 }
 
 pub fn run_display_manager(session_bus: bool) {
+    install_shutdown_handlers();
     check_pam_clear_module();
     spawn_token_janitor();
     if !session_bus {
-        // A previous daemon may have died while the security lockout held VT
-        // switching; the kernel flag survives process death, so clear it.
-        vt::unlock_switching();
+        // Restore a persisted lockout before starting anything else.  A
+        // previous daemon may have died while the lockout held VT switching;
+        // only clear the kernel flag when no lockout is still active.
+        restore_security_state();
         try_autologin();
         std::thread::spawn(supervise_greeter);
     }
@@ -927,7 +1112,39 @@ pub fn run_display_manager(session_bus: bool) {
     );
 
     loop {
-        std::thread::park();
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            // On a clean stop, release the kernel VT lock so systemctl stop
+            // does not leave the machine without VT switching until reboot.
+            // The lockout state itself stays on disk and is restored on the
+            // next start.
+            let unlocked = if session_bus {
+                false
+            } else {
+                vt::unlock_switching()
+            };
+            eprintln!(
+                "ddm: shutting down; VT switching {}",
+                if unlocked { "unblocked" } else { "could not be unblocked" }
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+extern "C" fn shutdown_handler(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_handlers() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = shutdown_handler as *const () as usize;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -1297,7 +1514,7 @@ fn apply_environment(entries: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::lockout_duration;
+    use super::{lockout_duration, parse_security_state};
     use std::time::Duration;
 
     #[test]
@@ -1309,5 +1526,16 @@ mod tests {
         assert_eq!(lockout_duration(7), Some(Duration::from_secs(900)));
         assert_eq!(lockout_duration(8), Some(Duration::from_secs(3600)));
         assert_eq!(lockout_duration(99), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn parses_persisted_security_state() {
+        let state = parse_security_state(
+            "failures=6\nlast_failure=1700000000\nlocked_until=1700000300\nlock_total=300\n",
+        );
+        assert_eq!(state.failures, 6);
+        assert_eq!(state.last_failure, 1_700_000_000);
+        assert_eq!(state.locked_until, 1_700_000_300);
+        assert_eq!(state.lock_total, 300);
     }
 }
