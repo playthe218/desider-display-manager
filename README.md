@@ -46,6 +46,12 @@ under `pam/`, `systemd/`, `dbus/`, `sysusers.d/`, `config/` and `compositor/`.
   accepted by the backend (default `1000` to `4294967295`; shells named
   `nologin` or `false` are rejected)
 
+## Localisation
+
+The greeter UI supports Chinese and English.  It selects Chinese for `zh*`
+values in `LC_ALL`, `LC_MESSAGES`, `LANGUAGE` or `LANG`; every other locale
+(including an unset or unsupported locale) falls back to English.
+
 ## License
 
 desider-display-manager is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE).

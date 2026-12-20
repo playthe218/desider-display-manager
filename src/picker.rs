@@ -21,9 +21,6 @@ const FRAME_MS: u64 = 16;
 const STEP_EASING: f64 = 0.28;
 const POSITION_EASING: f64 = 0.30;
 
-/// Tooltip for the manual entry ("other user") chip.
-const MANUAL_TOOLTIP: &str = "其它";
-
 pub struct AvatarPicker {
     pub root: gtk::Box,
     _inner: Rc<Inner>,
@@ -263,7 +260,7 @@ impl Inner {
         // not move the caret out of the login form.
         chip.set_focus_on_click(false);
         if index == self.users.len() {
-            chip.set_tooltip_text(Some(MANUAL_TOOLTIP));
+            chip.set_tooltip_text(Some(crate::i18n::t(crate::i18n::Key::OtherUser)));
             chip.set_child(Some(&silhouette_avatar(CHIP, "ddm-mini-avatar", 20)));
         } else {
             let user = &self.users[index];
