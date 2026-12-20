@@ -77,6 +77,7 @@ fn main() {
             return;
         }
         Some("--greeter-session") => {
+            require_root("--greeter-session");
             let user = args.get(1).cloned().unwrap_or_else(|| "desider".into());
             let tty = args.get(2).cloned().unwrap_or_else(|| "/dev/tty1".into());
             if let Err(err) = daemon::greeter_session(&user, &tty) {
@@ -86,6 +87,7 @@ fn main() {
             return;
         }
         Some("--user-session") => {
+            require_root("--user-session");
             let user = args.get(1).cloned().unwrap_or_default();
             let tty = args.get(2).cloned().unwrap_or_default();
             let exec = args.get(3..).map(|rest| rest.join(" ")).unwrap_or_default();
@@ -138,4 +140,14 @@ fn main() {
     });
 
     app.run_with_args(&ui::gtk_args(&raw));
+}
+
+/// Internal session modes must only run as root: they open PAM sessions and
+/// switch users on behalf of the display manager.
+fn require_root(mode: &str) {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("ddm: {mode} requires root");
+        std::process::exit(1);
+    }
 }

@@ -14,6 +14,7 @@ use gtk4::{self as gtk};
 use std::cell::Cell;
 use std::fs;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -740,24 +741,20 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
 
     // Lock state is queried on a worker thread: the GTK main loop must never
     // block on a D-Bus call (that used to freeze the pointer after a failed
-    // authentication).  Every account is polled so selecting one can show its
-    // lock state immediately instead of waiting for a poll tick.
-    let lock_cache: Arc<Mutex<Vec<Option<(bool, u64)>>>> =
-        Arc::new(Mutex::new(vec![None; users.len()]));
+    // authentication).  Only the selected account is polled at a fixed rate,
+    // so a hundred accounts do not cause a hundred D-Bus calls per second;
+    // switching accounts triggers one immediate fetch for the new account.
+    let lock_cache: LockCache = Arc::new(Mutex::new(vec![None; users.len()]));
+    let lock_current = Arc::new(AtomicUsize::new(initial_index));
     {
         let names: Vec<String> = users.iter().map(|user| user.name.clone()).collect();
         let cache = Arc::clone(&lock_cache);
+        let selected = Arc::clone(&lock_current);
         if !names.is_empty() {
             std::thread::spawn(move || loop {
-                for (index, name) in names.iter().enumerate() {
-                    let info =
-                        crate::auth_client::account_lock_info(name).unwrap_or((false, 0));
-                    let Ok(mut states) = cache.lock() else {
-                        return;
-                    };
-                    if index < states.len() {
-                        states[index] = Some(info);
-                    }
+                let index = selected.load(Ordering::Relaxed);
+                if index < names.len() {
+                    fetch_account_lock(&names[index], index, &cache);
                 }
                 std::thread::sleep(Duration::from_secs(1));
             });
@@ -785,6 +782,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let users = users.clone();
         let current = current.clone();
         let lock_cache = Arc::clone(&lock_cache);
+        let lock_current = Arc::clone(&lock_current);
         let apply_lock_state = apply_lock_state.clone();
         let page_a = page_a.clone();
         let page_b = page_b.clone();
@@ -800,6 +798,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
             }
             let manual = index == users.len();
             current.set(index);
+            lock_current.store(index, Ordering::Relaxed);
 
             let (target_name, target_page) =
                 if account_stack.visible_child_name().as_deref() == Some("a") {
@@ -835,6 +834,10 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 if !locked {
                     password.grab_focus();
                 }
+                // Do not wait for the one-second poll tick after switching.
+                let name = users[index].name.clone();
+                let cache = Arc::clone(&lock_cache);
+                std::thread::spawn(move || fetch_account_lock(&name, index, &cache));
             }
         })
     };
@@ -1747,6 +1750,18 @@ where
             Err(mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
         }
     });
+}
+
+type LockCache = Arc<Mutex<Vec<Option<(bool, u64)>>>>;
+
+/// Query one account's lock state and store it in the shared cache.
+fn fetch_account_lock(name: &str, index: usize, cache: &LockCache) {
+    let info = crate::auth_client::account_lock_info(name).unwrap_or((false, 0));
+    if let Ok(mut states) = cache.lock() {
+        if index < states.len() {
+            states[index] = Some(info);
+        }
+    }
 }
 
 /// Shake a row left and right a few times (wrong-password feedback).

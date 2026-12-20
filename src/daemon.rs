@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ const GREETER_TTY: &str = "tty1";
 /// Start the greeter anyway after this many consecutive logind query failures.
 const GREETER_WAIT_FAILURE_LIMIT: u32 = 5;
 static GREETER_WAIT_FAILURES: AtomicU32 = AtomicU32::new(0);
+static FORWARD_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 struct DisplayManager;
 
@@ -384,16 +386,6 @@ impl DisplayManager {
         desider::logind::connection()
             .and_then(|connection| desider::logind::logged_in_users(&connection))
             .ok_or_else(|| zbus::fdo::Error::Failed("cannot query logind".into()))
-    }
-
-    /// Username of the account the greeter should show by default.
-    #[zbus(name = "DefaultUser")]
-    fn default_user(&self) -> String {
-        desider::users::list()
-            .into_iter()
-            .find(|user| user.uid == 1000)
-            .map(|user| user.name)
-            .unwrap_or_default()
     }
 
     /// Emitted after a user session ended: the greeter clears its login
@@ -1033,7 +1025,11 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     ]);
     let result = run_session_child(user, command);
     drop(pam);
-    result
+    match result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("greeter session process exited with {status}")),
+        Err(err) => Err(err),
+    }
 }
 
 /// Child mode: open a user PAM session and exec the selected session.
@@ -1101,13 +1097,24 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     command.arg("-c").arg(exec);
     let result = run_session_child(user, command);
     drop(pam);
-    result
+    match result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("session process exited with {status}")),
+        Err(err) => Err(err),
+    }
 }
 
 /// Fork the real session process while this root helper keeps the PAM
 /// session open and waits for it.  Dropping the returned guard (in the
 /// caller) then runs `pam_close_session` and deletes PAM credentials.
-fn run_session_child(user: &str, mut command: Command) -> Result<(), String> {
+///
+/// SIGTERM and SIGHUP received by the helper are forwarded to the session's
+/// process group, so killing the helper also terminates the desktop and lets
+/// the caller close the PAM session.
+fn run_session_child(
+    user: &str,
+    mut command: Command,
+) -> Result<std::process::ExitStatus, String> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!(
@@ -1137,7 +1144,21 @@ fn run_session_child(user: &str, mut command: Command) -> Result<(), String> {
         unsafe { libc::_exit(127) };
     }
 
+    // The child called setsid(), so its pid is also its process-group id.
+    FORWARD_SIGNAL.store(0, Ordering::SeqCst);
+    install_signal_forwarding();
     loop {
+        let signal = FORWARD_SIGNAL.swap(0, Ordering::SeqCst);
+        if signal != 0 {
+            // A process group may not exist yet in the tiny window before the
+            // child's setsid(); fall back to the child pid itself.
+            if unsafe { libc::kill(-pid, signal) } != 0 {
+                unsafe {
+                    libc::kill(pid, signal);
+                }
+            }
+        }
+
         let mut status = 0;
         let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
         if rc == -1 {
@@ -1147,7 +1168,24 @@ fn run_session_child(user: &str, mut command: Command) -> Result<(), String> {
             }
             return Err(format!("waitpid failed: {err}"));
         }
-        return Ok(());
+        return Ok(std::process::ExitStatus::from_raw(status));
+    }
+}
+
+extern "C" fn forward_signal_handler(signal: libc::c_int) {
+    FORWARD_SIGNAL.store(signal, Ordering::SeqCst);
+}
+
+fn install_signal_forwarding() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = forward_signal_handler as *const () as usize;
+        // No SA_RESTART: a signal must interrupt waitpid so we can forward it.
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
