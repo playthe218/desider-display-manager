@@ -152,10 +152,15 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     let mut users: Vec<_> = if disable_user_list {
         Vec::new()
     } else {
-        let config = crate::config::Config::load();
         desider::users::list()
             .into_iter()
-            .filter(|user| config.includes(user.uid))
+            .filter(|user| {
+                user.uid != 0
+                    && system_config.includes_uid(user.uid)
+                    && desider::auth::passwd_info(&user.name)
+                        .map(|info| crate::config::shell_allowed(&info.shell))
+                        .unwrap_or(false)
+            })
             .collect()
     };
     users.sort_by_key(|user| user.uid);

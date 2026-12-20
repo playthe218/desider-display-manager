@@ -33,6 +33,9 @@ under `pam/`, `systemd/`, `dbus/`, `sysusers.d/`, `config/` and `compositor/`.
 - `DisableUserList=true|false` — hide the account picker so login requires a
   user name and password, and disable automatic login
 - `AutologinUser=` / `AutologinSession=` — automatic login
+- `UidMin=` / `UidMax=` — inclusive UID range shown in the greeter and
+  accepted by the backend (default `1000` to `4294967295`; shells named
+  `nologin` or `false` are rejected)
 
 ## License
 
