@@ -561,7 +561,10 @@ impl DisplayManager {
         if let Some(status) = desider::auth::faillock_status(&user) {
             return (true, status.remaining_secs);
         }
-        (desider::auth::account_locked(&user).unwrap_or(false), 0)
+        let locked = desider::auth::account_locked(&user)
+            .or_else(|| desider::users::accounts_locked(&user))
+            .unwrap_or(false);
+        (locked, 0)
     }
 
     /// Accounts with a real login session right now (greeter excluded).
@@ -623,6 +626,11 @@ fn reserve_tty(user: &str) -> Result<String, String> {
     match desider::logind::connection().and_then(|connection| desider::logind::used_vts(&connection)) {
         Some(vts) => used.extend(vts),
         None => eprintln!("ddm: cannot read logind sessions; using local VT reservations only"),
+    }
+    // Never allocate the VT that is currently on screen: it may be a text
+    // getty prompt that logind does not know about yet.
+    if let Some(active) = vt::active_vt() {
+        used.insert(active);
     }
 
     let Some(number) = vt::pick_free_vt(&used) else {
@@ -797,7 +805,7 @@ fn spawn_user_session(
 fn monitor_user_session(user: String, tty: String, mut child: std::process::Child) {
     let started = Instant::now();
     let mut connection = desider::logind::connection();
-    let mut absent = 0u32;
+    let mut absent_since: Option<Instant> = None;
     let mut seen = false;
     let mut child_status: Option<std::process::ExitStatus> = None;
     loop {
@@ -829,7 +837,7 @@ fn monitor_user_session(user: String, tty: String, mut child: std::process::Chil
 
         match present {
             Some(true) => {
-                absent = 0;
+                absent_since = None;
                 seen = true;
             }
             Some(false) => {
@@ -837,18 +845,28 @@ fn monitor_user_session(user: String, tty: String, mut child: std::process::Chil
                 // authority.  If it never reported the session, only the
                 // process exiting means the login is over.
                 if seen || child_status.is_some() {
-                    absent += 1;
+                    absent_since.get_or_insert_with(Instant::now);
+                } else {
+                    absent_since = None;
                 }
             }
             None => {
                 // logind is unreachable; the child exiting is all we have.
                 if child_status.is_some() {
-                    absent += 1;
+                    absent_since.get_or_insert_with(Instant::now);
                 }
             }
         }
 
-        if absent >= 2 {
+        // A brief logind hiccup must not kill a live desktop.  Require the
+        // logind session to stay missing for a grace period while the helper
+        // is still alive; if the helper itself exited, ending is quicker.
+        let grace = if child_status.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(10)
+        };
+        if absent_since.is_some_and(|since| since.elapsed() >= grace) {
             let _ = child.kill();
             let _ = child.wait();
             end_user_session(&user, &tty);
@@ -887,28 +905,17 @@ fn end_user_session(user: &str, tty: &str) {
 }
 
 fn should_return_to_greeter(ended_vt: Option<u32>) -> bool {
-    let active = vt::active_vt();
+    let Some(active) = vt::active_vt() else {
+        return false;
+    };
     let greeter_vt = vt::vtnr(GREETER_TTY);
-    if active == greeter_vt {
+    if Some(active) == greeter_vt {
         return false;
     }
-    if active == ended_vt {
-        return true;
-    }
-
-    // The active VT may belong to another user session; leave it alone.
-    let Some(connection) = desider::logind::connection() else {
-        return true;
-    };
-    let Some(active) = active else {
-        return true;
-    };
-    match desider::logind::list(&connection) {
-        Some(sessions) => !sessions.iter().any(|session| {
-            session.class == "user" && vt::vtnr(&session.tty) == Some(active)
-        }),
-        None => true,
-    }
+    // Only switch back when the VT that just ended is still the active one.
+    // If the user moved to another VT (another session, or a text getty
+    // prompt with no logind session), never steal the screen.
+    ended_vt == Some(active)
 }
 
 fn wake_greeter(reason: &str) {
@@ -1046,16 +1053,20 @@ fn try_autologin() {
 
     // Autologin skips Authenticate (and its pam_acct_mgmt), so enforce the
     // account lock checks here too.
-    match desider::auth::account_locked(&user) {
-        Some(false) => {}
-        Some(true) => {
-            eprintln!("ddmd: autologin skipped for {user}: account is locked");
-            return;
-        }
-        None => {
-            eprintln!("ddmd: autologin skipped for {user}: cannot verify account state");
-            return;
-        }
+    let shadow_locked = desider::auth::account_locked(&user);
+    let service_locked = desider::users::accounts_locked(&user);
+    if shadow_locked == Some(true) || service_locked == Some(true) {
+        eprintln!("ddmd: autologin skipped for {user}: account is locked");
+        return;
+    }
+    if shadow_locked.is_none() && service_locked.is_none() {
+        // NSS users (sssd/AD/homed) may not appear in /etc/shadow or
+        // AccountsService.  PAM account management still runs when the
+        // session is opened, so do not reject autologin solely for that.
+        eprintln!(
+            "ddmd: autologin warning for {user}: cannot verify account lock state; \
+             relying on PAM account checks"
+        );
     }
     if desider::auth::faillock_status(&user).is_some() {
         eprintln!("ddmd: autologin skipped for {user}: account is locked out by pam_faillock");
@@ -1082,8 +1093,6 @@ pub fn run_display_manager(session_bus: bool) {
         // previous daemon may have died while the lockout held VT switching;
         // only clear the kernel flag when no lockout is still active.
         restore_security_state();
-        try_autologin();
-        std::thread::spawn(supervise_greeter);
     }
 
     let connection = if session_bus {
@@ -1112,6 +1121,13 @@ pub fn run_display_manager(session_bus: bool) {
         });
 
     let _ = daemon_connection().set(connection.clone());
+
+    // Only start the greeter (and autologin) after the D-Bus name is owned so
+    // the greeter's very first backend call cannot race the daemon startup.
+    if !session_bus {
+        try_autologin();
+        std::thread::spawn(supervise_greeter);
+    }
 
     eprintln!(
         "ddm: serving on {} bus as io.github.playthe218.DisplayManager",
