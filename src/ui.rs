@@ -1021,14 +1021,22 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
             spawn_async(
                 crate::auth_client::logged_in_users,
                 move |users: Option<Vec<String>>| {
-                    let users = users.unwrap_or_default();
-                    if users.is_empty() {
-                        run_power(action);
-                        return;
+                    match users {
+                        Some(users) if users.is_empty() => run_power(action),
+                        Some(_) => {
+                            *pending.borrow_mut() = Some(action);
+                            dialog.show(&i18n::power_confirm(i18n::current_lang(), action));
+                        }
+                        None => {
+                            // Never fail open when the logged-in user list
+                            // cannot be determined.
+                            *pending.borrow_mut() = Some(action);
+                            dialog.show(&i18n::power_confirm_unknown(
+                                i18n::current_lang(),
+                                action,
+                            ));
+                        }
                     }
-
-                    *pending.borrow_mut() = Some(action);
-                    dialog.show(&i18n::power_confirm(i18n::current_lang(), action));
                 },
             );
         })
@@ -1245,6 +1253,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let power_menu = power_menu.clone();
         let field_stack = field_stack.clone();
         let manual_mode = manual_mode.clone();
+        let hide_lockout = hide_lockout.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(200), move || {
             let mut woke = false;
             while receiver.try_recv().is_ok() {
@@ -1260,7 +1269,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 status.set_label("");
                 authenticating.set(false);
                 confirm.hide();
-                hide_modal(&lockout_revealer);
+                hide_lockout();
                 session_menu.set_reveal_child(false);
                 power_menu.set_reveal_child(false);
                 field_stack.set_visible_child_name("password");
@@ -1547,20 +1556,34 @@ fn load_last_login() -> (Option<String>, Option<String>) {
 }
 
 /// custom wallpaper can be tried in test mode without rebuilding.
+const MAX_BACKGROUND_BYTES: u64 = 32 * 1024 * 1024;
+
+fn load_texture_bounded(path: &std::path::Path, max_bytes: u64) -> Option<gtk::gdk::Texture> {
+    use std::io::Read;
+
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&bytes)).ok()
+}
+
 fn load_background() -> Option<gtk::gdk::Texture> {
     if let Some(path) = crate::config::SystemConfig::load().background {
-        if let Ok(texture) = gtk::gdk::Texture::from_filename(&path) {
+        if let Some(texture) = load_texture_bounded(&path, MAX_BACKGROUND_BYTES) {
             return Some(texture);
         }
     }
 
     let custom = desider::config::config_dir().join("background.png");
-    if custom.is_file() {
-        if let Ok(bytes) = fs::read(&custom) {
-            if let Ok(texture) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&bytes)) {
-                return Some(texture);
-            }
-        }
+    if let Some(texture) = load_texture_bounded(&custom, MAX_BACKGROUND_BYTES) {
+        return Some(texture);
     }
 
     gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(DEFAULT_BACKGROUND)).ok()
@@ -1748,11 +1771,13 @@ where
     W: FnOnce() -> T + Send + 'static,
     D: FnOnce(T) + 'static,
 {
+    const ASYNC_TIMEOUT: Duration = Duration::from_secs(10);
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(work());
     });
 
+    let started = std::time::Instant::now();
     let mut done = Some(done);
     gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
         match receiver.try_recv() {
@@ -1762,7 +1787,14 @@ where
                 }
                 gtk::glib::ControlFlow::Break
             }
-            Err(mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Empty) => {
+                if started.elapsed() >= ASYNC_TIMEOUT {
+                    eprintln!("ddm: UI backend request timed out");
+                    gtk::glib::ControlFlow::Break
+                } else {
+                    gtk::glib::ControlFlow::Continue
+                }
+            }
             Err(mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
         }
     });

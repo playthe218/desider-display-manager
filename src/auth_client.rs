@@ -4,12 +4,16 @@
 //! the system D-Bus service; only a root-run greeter falls back to in-process
 //! PAM (development/transitional).
 
+use std::time::Duration;
+
 use zbus::blocking::Connection;
 use zbus::proxy;
 
 const BUS_NAME: &str = "io.github.playthe218.DisplayManager";
 const OBJECT_PATH: &str = "/io/github/playthe218/DisplayManager";
 const INTERFACE: &str = "io.github.playthe218.DisplayManager";
+const QUICK_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Signals the daemon sends to the greeter.
 #[proxy(
@@ -78,7 +82,7 @@ pub fn start_session(user: &str, token: &str, exec: &str) -> Result<(), String> 
 
 /// Lock state plus remaining lockout seconds (0 = permanent/unavailable).
 pub fn account_lock_info(user: &str) -> Option<(bool, u64)> {
-    if let Some(connection) = bus() {
+    if let Some(connection) = quick_bus() {
         let result = connection.call_method(
             Some(BUS_NAME),
             OBJECT_PATH,
@@ -107,7 +111,7 @@ pub fn account_lock_info(user: &str) -> Option<(bool, u64)> {
 /// `None` means "could not find out"; an empty list means nobody is logged
 /// in (only the greeter is running).
 pub fn logged_in_users() -> Option<Vec<String>> {
-    if let Some(connection) = bus() {
+    if let Some(connection) = quick_bus() {
         if let Ok(reply) = connection.call_method(
             Some(BUS_NAME),
             OBJECT_PATH,
@@ -127,7 +131,7 @@ pub fn logged_in_users() -> Option<Vec<String>> {
 
 /// Shared security lockout: `(locked, remaining_secs, total_secs)`.
 pub fn auth_lock_info() -> Option<(bool, u64, u64)> {
-    let connection = bus()?;
+    let connection = quick_bus()?;
     let reply = connection
         .call_method(
             Some(BUS_NAME),
@@ -176,7 +180,7 @@ pub fn power(action: PowerAction) -> Result<(), String> {
     };
 
     let connection =
-        bus().ok_or_else(|| crate::i18n::t(crate::i18n::Key::AuthBackendUnavailable))?;
+        quick_bus().ok_or_else(|| crate::i18n::t(crate::i18n::Key::AuthBackendUnavailable))?;
     let reply = connection
         .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), method, &())
         .map_err(|err| err.to_string())?;
@@ -214,11 +218,20 @@ fn backend_authenticate(user: &str, password: &str) -> Result<String, BackendErr
 }
 
 fn bus() -> Option<Connection> {
-    if std::env::var("DESIDER_DDM_BUS").as_deref() == Ok("session") {
-        Connection::session().ok()
+    connect(AUTH_TIMEOUT)
+}
+
+fn quick_bus() -> Option<Connection> {
+    connect(QUICK_TIMEOUT)
+}
+
+fn connect(timeout: Duration) -> Option<Connection> {
+    let builder = if std::env::var("DESIDER_DDM_BUS").as_deref() == Ok("session") {
+        zbus::blocking::connection::Builder::session().ok()?
     } else {
-        Connection::system().ok()
-    }
+        zbus::blocking::connection::Builder::system().ok()?
+    };
+    builder.method_timeout(timeout).build().ok()
 }
 
 fn is_root() -> bool {

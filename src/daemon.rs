@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zbus::blocking::Connection;
 use zbus::interface;
@@ -22,10 +22,15 @@ use crate::vt;
 const GREETER_USER: &str = "desider";
 /// VT the greeter lives on; user sessions start at tty2.
 const GREETER_TTY: &str = "tty1";
+/// Upper bound for a password passed to the root session helper via stdin.
+const MAX_SESSION_PASSWORD: usize = 4096;
+/// Safe fallback PATH for a session when PAM does not provide one.
+const SESSION_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Start the greeter anyway after this many consecutive logind query failures.
 const GREETER_WAIT_FAILURE_LIMIT: u32 = 5;
 static GREETER_WAIT_FAILURES: AtomicU32 = AtomicU32::new(0);
 static FORWARD_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct DisplayManager;
 
@@ -141,6 +146,183 @@ fn security_state() -> &'static Mutex<SecurityState> {
     STATE.get_or_init(|| Mutex::new(SecurityState::default()))
 }
 
+const SECURITY_STATE_FILE: &str = "/var/lib/desider-display-manager/security-state";
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(Default)]
+struct PersistedSecurity {
+    failures: u32,
+    last_failure: u64,
+    locked_until: u64,
+    lock_total: u64,
+}
+
+fn parse_security_state(text: &str) -> PersistedSecurity {
+    let mut persisted = PersistedSecurity::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "failures" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.failures = parsed;
+                }
+            }
+            "last_failure" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.last_failure = parsed;
+                }
+            }
+            "locked_until" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.locked_until = parsed;
+                }
+            }
+            "lock_total" => {
+                if let Ok(parsed) = value.parse() {
+                    persisted.lock_total = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    persisted
+}
+
+/// Persist the failure counter and active lockout so a daemon restart or
+/// reboot cannot clear the lockout state.
+fn persist_security_state() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let now_instant = Instant::now();
+    let now_system = SystemTime::now();
+    let (failures, last_failure, locked_until, lock_total) = {
+        let state = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        let last_failure = state
+            .last_failure
+            .map(|time| {
+                let elapsed = now_instant.saturating_duration_since(time);
+                unix_secs(now_system.checked_sub(elapsed).unwrap_or(UNIX_EPOCH))
+            })
+            .unwrap_or(0);
+        let (locked_until, lock_total) = match state.locked {
+            Some(window) if window.until > now_instant => {
+                let remaining = window.until - now_instant;
+                (unix_secs(now_system + remaining), window.total.as_secs())
+            }
+            _ => (0, 0),
+        };
+        (state.failures, last_failure, locked_until, lock_total)
+    };
+
+    let content = format!(
+        "failures={failures}\nlast_failure={last_failure}\n\
+         locked_until={locked_until}\nlock_total={lock_total}\n"
+    );
+    let dir = std::path::Path::new(LAST_LOGIN_DIR);
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("ddm: cannot create {LAST_LOGIN_DIR}: {err}");
+        return;
+    }
+    let tmp = dir.join("security-state.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        drop(file);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, SECURITY_STATE_FILE)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("ddm: cannot save security state: {err}");
+    }
+}
+
+/// Restore the persisted lockout after startup.  If a lockout is still
+/// active, keep VT switching locked; otherwise clear a stale kernel lock.
+fn restore_security_state() {
+    let now_system = SystemTime::now();
+    let now_instant = Instant::now();
+    let now_epoch = unix_secs(now_system);
+    let persisted = std::fs::read_to_string(SECURITY_STATE_FILE)
+        .map(|text| parse_security_state(&text))
+        .unwrap_or_default();
+
+    let mut state = SecurityState::default();
+    let mut last_recent = false;
+    if persisted.last_failure != 0 && now_epoch >= persisted.last_failure {
+        let elapsed = now_epoch - persisted.last_failure;
+        if elapsed < FAILURE_DECAY.as_secs() {
+            state.failures = persisted.failures;
+            state.last_failure =
+                Some(now_instant.checked_sub(Duration::from_secs(elapsed)).unwrap_or(now_instant));
+            last_recent = true;
+        }
+    }
+    if persisted.locked_until > now_epoch {
+        let remaining = Duration::from_secs(persisted.locked_until - now_epoch);
+        let total = if persisted.lock_total > 0 {
+            Duration::from_secs(persisted.lock_total)
+        } else {
+            remaining
+        };
+        state.locked = Some(LockWindow {
+            until: now_instant + remaining,
+            total,
+        });
+        if !last_recent {
+            state.failures = persisted.failures;
+        }
+    }
+
+    let locked_remaining = {
+        let mut guard = security_state().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = state;
+        guard
+            .locked
+            .filter(|window| window.until > Instant::now())
+            .map(|window| window.until.saturating_duration_since(Instant::now()))
+    };
+    if let Some(remaining) = locked_remaining {
+        let blocked = vt::lock_switching();
+        eprintln!(
+            "ddm: restoring security lockout ({}s remaining); VT switching {}",
+            remaining.as_secs(),
+            if blocked { "blocked" } else { "NOT blocked" }
+        );
+        schedule_lock_expiry(remaining);
+    } else {
+        let unlocked = vt::unlock_switching();
+        if unlocked {
+            eprintln!("ddm: cleared stale VT switching lock");
+        }
+    }
+    persist_security_state();
+}
+
+fn schedule_lock_expiry(duration: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        expire_security_lock();
+    });
+}
+
 /// Lockout duration for the n-th failed password attempt (all users share the
 /// counter): 5 → 1 min, 6 → 5 min, 7 → 15 min, 8+ → 1 hour.
 fn lockout_duration(failures: u32) -> Option<Duration> {
@@ -195,6 +377,7 @@ fn note_failed_authentication() {
         (state.failures, duration)
     };
 
+    persist_security_state();
     let Some(duration) = duration else {
         eprintln!("ddm: failed password ({failures} total) — not locked out yet");
         return;
@@ -208,10 +391,7 @@ fn note_failed_authentication() {
     );
 
     // The daemon owns the lock: unlock even if the greeter goes away.
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        expire_security_lock();
-    });
+    schedule_lock_expiry(duration);
 }
 
 fn expire_security_lock() {
@@ -233,6 +413,7 @@ fn expire_security_lock() {
     }
 
     let unlocked = vt::unlock_switching();
+    persist_security_state();
     eprintln!(
         "ddm: security lockout ended; VT switching {}",
         if unlocked { "unblocked" } else { "could not be unblocked" }
@@ -303,14 +484,20 @@ impl DisplayManager {
                     }
                 }
             }
-            Err(desider::auth::AuthError::Failed(message)) => {
-                eprintln!("ddmd: authentication failed for {user}: {message}");
-                note_failed_authentication();
-                (false, message)
-            }
             Err(err) => {
-                eprintln!("ddmd: authentication error for {user}: {err}");
-                (false, err.to_string())
+                match &err {
+                    desider::auth::AuthError::Failed(message) => {
+                        eprintln!("ddmd: authentication failed for {user}: {message}");
+                    }
+                    desider::auth::AuthError::Account(message) => {
+                        eprintln!("ddmd: account check failed for {user}: {message}");
+                    }
+                    _ => eprintln!("ddmd: authentication error for {user}: {err}"),
+                }
+                note_failed_authentication();
+                // Keep the externally visible message identical for unknown
+                // and existing accounts so it cannot be used for enumeration.
+                (false, "authentication failed".into())
             }
         }
     }
@@ -374,7 +561,10 @@ impl DisplayManager {
         if let Some(status) = desider::auth::faillock_status(&user) {
             return (true, status.remaining_secs);
         }
-        (desider::auth::account_locked(&user).unwrap_or(false), 0)
+        let locked = desider::auth::account_locked(&user)
+            .or_else(|| desider::users::accounts_locked(&user))
+            .unwrap_or(false);
+        (locked, 0)
     }
 
     /// Accounts with a real login session right now (greeter excluded).
@@ -398,6 +588,9 @@ impl DisplayManager {
 }
 
 fn power_action(method: &str) -> (bool, String) {
+    if let (true, remaining, _) = security_lock_info() {
+        return (false, format!("system is locked for {remaining}s"));
+    }
     let result = Connection::system()
         .and_then(|connection| {
             connection.call_method(
@@ -433,6 +626,11 @@ fn reserve_tty(user: &str) -> Result<String, String> {
     match desider::logind::connection().and_then(|connection| desider::logind::used_vts(&connection)) {
         Some(vts) => used.extend(vts),
         None => eprintln!("ddm: cannot read logind sessions; using local VT reservations only"),
+    }
+    // Never allocate the VT that is currently on screen: it may be a text
+    // getty prompt that logind does not know about yet.
+    if let Some(active) = vt::active_vt() {
+        used.insert(active);
     }
 
     let Some(number) = vt::pick_free_vt(&used) else {
@@ -607,7 +805,7 @@ fn spawn_user_session(
 fn monitor_user_session(user: String, tty: String, mut child: std::process::Child) {
     let started = Instant::now();
     let mut connection = desider::logind::connection();
-    let mut absent = 0u32;
+    let mut absent_since: Option<Instant> = None;
     let mut seen = false;
     let mut child_status: Option<std::process::ExitStatus> = None;
     loop {
@@ -639,7 +837,7 @@ fn monitor_user_session(user: String, tty: String, mut child: std::process::Chil
 
         match present {
             Some(true) => {
-                absent = 0;
+                absent_since = None;
                 seen = true;
             }
             Some(false) => {
@@ -647,18 +845,28 @@ fn monitor_user_session(user: String, tty: String, mut child: std::process::Chil
                 // authority.  If it never reported the session, only the
                 // process exiting means the login is over.
                 if seen || child_status.is_some() {
-                    absent += 1;
+                    absent_since.get_or_insert_with(Instant::now);
+                } else {
+                    absent_since = None;
                 }
             }
             None => {
                 // logind is unreachable; the child exiting is all we have.
                 if child_status.is_some() {
-                    absent += 1;
+                    absent_since.get_or_insert_with(Instant::now);
                 }
             }
         }
 
-        if absent >= 2 {
+        // A brief logind hiccup must not kill a live desktop.  Require the
+        // logind session to stay missing for a grace period while the helper
+        // is still alive; if the helper itself exited, ending is quicker.
+        let grace = if child_status.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(10)
+        };
+        if absent_since.is_some_and(|since| since.elapsed() >= grace) {
             let _ = child.kill();
             let _ = child.wait();
             end_user_session(&user, &tty);
@@ -697,28 +905,17 @@ fn end_user_session(user: &str, tty: &str) {
 }
 
 fn should_return_to_greeter(ended_vt: Option<u32>) -> bool {
-    let active = vt::active_vt();
+    let Some(active) = vt::active_vt() else {
+        return false;
+    };
     let greeter_vt = vt::vtnr(GREETER_TTY);
-    if active == greeter_vt {
+    if Some(active) == greeter_vt {
         return false;
     }
-    if active == ended_vt {
-        return true;
-    }
-
-    // The active VT may belong to another user session; leave it alone.
-    let Some(connection) = desider::logind::connection() else {
-        return true;
-    };
-    let Some(active) = active else {
-        return true;
-    };
-    match desider::logind::list(&connection) {
-        Some(sessions) => !sessions.iter().any(|session| {
-            session.class == "user" && vt::vtnr(&session.tty) == Some(active)
-        }),
-        None => true,
-    }
+    // Only switch back when the VT that just ended is still the active one.
+    // If the user moved to another VT (another session, or a text getty
+    // prompt with no logind session), never steal the screen.
+    ended_vt == Some(active)
 }
 
 fn wake_greeter(reason: &str) {
@@ -856,16 +1053,20 @@ fn try_autologin() {
 
     // Autologin skips Authenticate (and its pam_acct_mgmt), so enforce the
     // account lock checks here too.
-    match desider::auth::account_locked(&user) {
-        Some(false) => {}
-        Some(true) => {
-            eprintln!("ddmd: autologin skipped for {user}: account is locked");
-            return;
-        }
-        None => {
-            eprintln!("ddmd: autologin skipped for {user}: cannot verify account state");
-            return;
-        }
+    let shadow_locked = desider::auth::account_locked(&user);
+    let service_locked = desider::users::accounts_locked(&user);
+    if shadow_locked == Some(true) || service_locked == Some(true) {
+        eprintln!("ddmd: autologin skipped for {user}: account is locked");
+        return;
+    }
+    if shadow_locked.is_none() && service_locked.is_none() {
+        // NSS users (sssd/AD/homed) may not appear in /etc/shadow or
+        // AccountsService.  PAM account management still runs when the
+        // session is opened, so do not reject autologin solely for that.
+        eprintln!(
+            "ddmd: autologin warning for {user}: cannot verify account lock state; \
+             relying on PAM account checks"
+        );
     }
     if desider::auth::faillock_status(&user).is_some() {
         eprintln!("ddmd: autologin skipped for {user}: account is locked out by pam_faillock");
@@ -884,14 +1085,14 @@ fn try_autologin() {
 }
 
 pub fn run_display_manager(session_bus: bool) {
+    install_shutdown_handlers();
     check_pam_clear_module();
     spawn_token_janitor();
     if !session_bus {
-        // A previous daemon may have died while the security lockout held VT
-        // switching; the kernel flag survives process death, so clear it.
-        vt::unlock_switching();
-        try_autologin();
-        std::thread::spawn(supervise_greeter);
+        // Restore a persisted lockout before starting anything else.  A
+        // previous daemon may have died while the lockout held VT switching;
+        // only clear the kernel flag when no lockout is still active.
+        restore_security_state();
     }
 
     let connection = if session_bus {
@@ -921,13 +1122,52 @@ pub fn run_display_manager(session_bus: bool) {
 
     let _ = daemon_connection().set(connection.clone());
 
+    // Only start the greeter (and autologin) after the D-Bus name is owned so
+    // the greeter's very first backend call cannot race the daemon startup.
+    if !session_bus {
+        try_autologin();
+        std::thread::spawn(supervise_greeter);
+    }
+
     eprintln!(
         "ddm: serving on {} bus as io.github.playthe218.DisplayManager",
         if session_bus { "session" } else { "system" }
     );
 
     loop {
-        std::thread::park();
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            // On a clean stop, release the kernel VT lock so systemctl stop
+            // does not leave the machine without VT switching until reboot.
+            // The lockout state itself stays on disk and is restored on the
+            // next start.
+            let unlocked = if session_bus {
+                false
+            } else {
+                vt::unlock_switching()
+            };
+            eprintln!(
+                "ddm: shutting down; VT switching {}",
+                if unlocked { "unblocked" } else { "could not be unblocked" }
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+extern "C" fn shutdown_handler(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_handlers() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = shutdown_handler as *const () as usize;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -1035,14 +1275,14 @@ fn greeter_should_wait() -> bool {
 /// exec weston with the greeter inside it.
 pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     let pam_tty = format!("/dev/{}", tty.trim_start_matches("/dev/"));
-    let (pam, environment) = desider::auth::open_session("desider-greeter", user, &pam_tty)
+    let (pam, mut session_env) = desider::auth::open_session("desider-greeter", user, &pam_tty)
         .map_err(|err| err.to_string())?;
-    apply_environment(&environment);
-    std::env::set_var("XDG_SESSION_TYPE", "wayland");
-    std::env::set_var("XDG_SESSION_CLASS", "greeter");
-    std::env::set_var("XDG_CURRENT_DESKTOP", "Desider");
-    std::env::set_var("XDG_SESSION_DESKTOP", "Desider");
-    prepare_vt_environment(tty);
+    set_env_entry(&mut session_env, "XDG_SESSION_TYPE", "wayland");
+    set_env_entry(&mut session_env, "XDG_SESSION_CLASS", "greeter");
+    set_env_entry(&mut session_env, "XDG_CURRENT_DESKTOP", "Desider");
+    set_env_entry(&mut session_env, "XDG_SESSION_DESKTOP", "Desider");
+    prepare_session_environment(&mut session_env, tty);
+    apply_environment(&session_env);
 
     stop_getty(tty);
     activate_own_session(user, tty);
@@ -1055,25 +1295,26 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
         "/usr/bin/desider-display-manager",
         "--greeter",
     ]);
-    let result = run_session_child(user, command);
+    let result = run_session_child(user, command, &session_env);
     drop(pam);
     finish_session(result, "greeter session")
 }
 
 /// Child mode: open a user PAM session and exec the selected session.
 pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
-    // The daemon passes the session's desktop identity; fall back to the old
-    // Desider defaults if the helper was invoked without it.
-    let session_kind = match std::env::var("DDM_SESSION_TYPE").ok().as_deref() {
-        Some("x11") => desider::sessions::SessionKind::X11,
-        _ => desider::sessions::SessionKind::Wayland,
+    // Re-validate the exec command against the installed system session
+    // definitions instead of trusting argv/env from the caller.
+    let raw_exec = exec.trim();
+    if desider::sessions::strip_desktop_codes(raw_exec).is_empty() {
+        return Err("no session command".into());
+    }
+    let Some(session) = desider::sessions::find_by_exec(raw_exec) else {
+        return Err("session command is not in system session definitions".into());
     };
-    let desktop_id = std::env::var("DDM_SESSION_DESKTOP")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let desktop_names = std::env::var("DDM_SESSION_NAMES")
-        .ok()
-        .filter(|value| !value.is_empty());
+    let session_kind = session.kind;
+    let desktop_names = session.current_desktop();
+    let exec = session.cleaned_exec();
+    let desktop_id = session.id;
     for name in ["DDM_SESSION_DESKTOP", "DDM_SESSION_NAMES", "DDM_SESSION_TYPE"] {
         std::env::remove_var(name);
     }
@@ -1084,16 +1325,33 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     // Read optional password passed via stdin pipe for keyring unlock.  It is
     // zeroized as soon as PAM has consumed it, before this helper waits for
     // the session to end.
-    let (pam, environment) = {
-        let mut pw_buf = Zeroizing::new(String::new());
+    let (pam, mut session_env) = {
+        let mut pw_buf = Zeroizing::new(vec![0u8; MAX_SESSION_PASSWORD + 1]);
+        let mut len = 0usize;
         {
             use std::io::Read;
-            let _ = std::io::stdin().read_to_string(&mut *pw_buf);
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                match stdin.read(&mut pw_buf[len..]) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        len += read;
+                        if len > MAX_SESSION_PASSWORD {
+                            return Err("session password too long".into());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("cannot read session password: {err}")),
+                }
+            }
         }
-        let password = if pw_buf.is_empty() {
+        let password = if len == 0 {
             None
         } else {
-            Some(pw_buf.as_str())
+            Some(
+                std::str::from_utf8(&pw_buf[..len])
+                    .map_err(|_| "invalid session password".to_string())?,
+            )
         };
         desider::auth::open_session_with_password(
             session_kind.pam_service(),
@@ -1103,18 +1361,12 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
         )
         .map_err(|err| err.to_string())?
     };
-    apply_environment(&environment);
-    std::env::set_var("XDG_SESSION_TYPE", session_kind.xdg_type());
-    std::env::set_var("XDG_SESSION_CLASS", "user");
-    std::env::set_var(
-        "XDG_CURRENT_DESKTOP",
-        desktop_names.unwrap_or_else(|| "Desider".to_string()),
-    );
-    std::env::set_var(
-        "XDG_SESSION_DESKTOP",
-        desktop_id.unwrap_or_else(|| "Desider".to_string()),
-    );
-    prepare_vt_environment(tty);
+    set_env_entry(&mut session_env, "XDG_SESSION_TYPE", session_kind.xdg_type());
+    set_env_entry(&mut session_env, "XDG_SESSION_CLASS", "user");
+    set_env_entry(&mut session_env, "XDG_CURRENT_DESKTOP", &desktop_names);
+    set_env_entry(&mut session_env, "XDG_SESSION_DESKTOP", &desktop_id);
+    prepare_session_environment(&mut session_env, tty);
+    apply_environment(&session_env);
 
     stop_getty(tty);
     activate_own_session(user, tty);
@@ -1122,8 +1374,8 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     stop_getty(tty);
 
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(exec);
-    let result = run_session_child(user, command);
+    command.arg("-c").arg(&exec);
+    let result = run_session_child(user, command, &session_env);
     drop(pam);
     finish_session(result, "session")
 }
@@ -1159,6 +1411,7 @@ fn finish_session(
 fn run_session_child(
     user: &str,
     mut command: Command,
+    environment: &[String],
 ) -> Result<std::process::ExitStatus, String> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -1184,6 +1437,7 @@ fn run_session_child(
             eprintln!("ddm: cannot switch to {user}: {err}");
             unsafe { libc::_exit(127) };
         }
+        apply_environment(environment);
         let err = command.exec();
         eprintln!("ddm: session exec failed: {err}");
         unsafe { libc::_exit(127) };
@@ -1240,14 +1494,37 @@ fn install_signal_forwarding() {
     }
 }
 
-fn prepare_vt_environment(tty: &str) {
-    if let Some(number) = vt::vtnr(tty) {
-        if std::env::var_os("XDG_VTNR").is_none() {
-            std::env::set_var("XDG_VTNR", number.to_string());
+fn env_has(entries: &[String], key: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.split_once('=').map_or(false, |(name, _)| name == key))
+}
+
+fn set_env_entry(entries: &mut Vec<String>, key: &str, value: &str) {
+    entries.retain(|entry| entry.split_once('=').map_or(true, |(name, _)| name != key));
+    entries.push(format!("{key}={value}"));
+}
+
+fn prepare_session_environment(entries: &mut Vec<String>, tty: &str) {
+    if !env_has(entries, "PATH") {
+        set_env_entry(entries, "PATH", SESSION_PATH);
+    }
+    // The session stack has no pam_env; keep the daemon's locale/timezone
+    // unless PAM already supplied one.
+    for (key, value) in std::env::vars() {
+        if (key == "LANG" || key == "LANGUAGE" || key == "TZ" || key.starts_with("LC_"))
+            && !env_has(entries, &key)
+        {
+            entries.push(format!("{key}={value}"));
         }
     }
-    if std::env::var_os("XDG_SEAT").is_none() {
-        std::env::set_var("XDG_SEAT", "seat0");
+    if !env_has(entries, "XDG_VTNR") {
+        if let Some(number) = vt::vtnr(tty) {
+            set_env_entry(entries, "XDG_VTNR", &number.to_string());
+        }
+    }
+    if !env_has(entries, "XDG_SEAT") {
+        set_env_entry(entries, "XDG_SEAT", "seat0");
     }
 }
 
@@ -1297,7 +1574,7 @@ fn apply_environment(entries: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::lockout_duration;
+    use super::{lockout_duration, parse_security_state};
     use std::time::Duration;
 
     #[test]
@@ -1309,5 +1586,16 @@ mod tests {
         assert_eq!(lockout_duration(7), Some(Duration::from_secs(900)));
         assert_eq!(lockout_duration(8), Some(Duration::from_secs(3600)));
         assert_eq!(lockout_duration(99), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn parses_persisted_security_state() {
+        let state = parse_security_state(
+            "failures=6\nlast_failure=1700000000\nlocked_until=1700000300\nlock_total=300\n",
+        );
+        assert_eq!(state.failures, 6);
+        assert_eq!(state.last_failure, 1_700_000_000);
+        assert_eq!(state.locked_until, 1_700_000_300);
+        assert_eq!(state.lock_total, 300);
     }
 }
