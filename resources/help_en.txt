@@ -1,0 +1,31 @@
+Desider Display Manager {version}
+
+Usage:
+  desider-display-manager [options]
+
+Modes:
+  (no arguments), --greeter  Show the greeter (real mode must run as user 'desider')
+  --display-manager          Run the display manager daemon as root (for systemd)
+  --test                     Test mode: do not start sessions or change the system; Esc exits
+  --screenshot <path>        Render one frame to PNG in test mode and exit
+
+Development options:
+  --session                  Development daemon on the session bus; no greeter
+  -h, --help                 Show this help
+  -V, --version              Show the version
+
+Environment variables (development/debugging):
+  DESIDER_DDM_BUS=session   Connect the greeter to the --session backend over the session bus
+  DDM_SCREENSHOT_POWER      Open the power menu on startup
+  DDM_SCREENSHOT_SESSION    Open the session menu on startup
+  DDM_SCREENSHOT_CONFIRM    Show the power confirmation dialog on startup
+  DDM_SCREENSHOT_LOCK=<minutes>  Show the global lockout overlay on startup
+  DDM_SCREENSHOT_DELAY_MS   Delay before the screenshot in milliseconds (default 600)
+
+Configuration files:
+  /etc/desider/desider-display-manager.conf  Background=<wallpaper path>
+                                             BannerText="<banner text>"
+                                             DisableUserList=true|false
+                                             AutologinUser/AutologinSession
+                                             UidMin/UidMax
+  /etc/desider/weston.ini                    Greeter compositor configuration
