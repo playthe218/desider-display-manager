@@ -1547,20 +1547,34 @@ fn load_last_login() -> (Option<String>, Option<String>) {
 }
 
 /// custom wallpaper can be tried in test mode without rebuilding.
+const MAX_BACKGROUND_BYTES: u64 = 32 * 1024 * 1024;
+
+fn load_texture_bounded(path: &std::path::Path, max_bytes: u64) -> Option<gtk::gdk::Texture> {
+    use std::io::Read;
+
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&bytes)).ok()
+}
+
 fn load_background() -> Option<gtk::gdk::Texture> {
     if let Some(path) = crate::config::SystemConfig::load().background {
-        if let Ok(texture) = gtk::gdk::Texture::from_filename(&path) {
+        if let Some(texture) = load_texture_bounded(&path, MAX_BACKGROUND_BYTES) {
             return Some(texture);
         }
     }
 
     let custom = desider::config::config_dir().join("background.png");
-    if custom.is_file() {
-        if let Ok(bytes) = fs::read(&custom) {
-            if let Ok(texture) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&bytes)) {
-                return Some(texture);
-            }
-        }
+    if let Some(texture) = load_texture_bounded(&custom, MAX_BACKGROUND_BYTES) {
+        return Some(texture);
     }
 
     gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(DEFAULT_BACKGROUND)).ok()
