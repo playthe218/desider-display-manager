@@ -178,14 +178,9 @@ pub fn retry_minutes(lang: Lang, minutes: u64) -> String {
     }
 }
 
-pub fn lockout_message(lang: Lang, total_secs: u64) -> String {
-    if total_secs >= 3600 {
-        return match lang {
-            Lang::Zh => "请 1 小时后再试".into(),
-            Lang::En => "Try again in 1 hour".into(),
-        };
-    }
-    let minutes = total_secs.div_ceil(60).max(1);
+/// Live countdown for the full-screen security lockout (updated every second).
+pub fn lockout_countdown(lang: Lang, seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60).max(1);
     retry_minutes(lang, minutes)
 }
 
@@ -220,11 +215,15 @@ mod tests {
 
     #[test]
     fn formats_messages_in_both_languages() {
-        assert_eq!(lockout_message(Lang::Zh, 60), "请 1 分钟后再试");
-        assert_eq!(lockout_message(Lang::En, 60), "Try again in 1 minute");
-        assert_eq!(lockout_message(Lang::En, 300), "Try again in 5 minutes");
-        assert_eq!(lockout_message(Lang::Zh, 3600), "请 1 小时后再试");
-        assert_eq!(lockout_message(Lang::En, 3600), "Try again in 1 hour");
+        assert_eq!(lockout_countdown(Lang::Zh, 60), "请 1 分钟后再试");
+        assert_eq!(lockout_countdown(Lang::En, 60), "Try again in 1 minute");
+        assert_eq!(lockout_countdown(Lang::Zh, 300), "请 5 分钟后再试");
+        assert_eq!(lockout_countdown(Lang::En, 300), "Try again in 5 minutes");
+        assert_eq!(lockout_countdown(Lang::Zh, 3600), "请 60 分钟后再试");
+        assert_eq!(
+            lockout_countdown(Lang::En, 3600),
+            "Try again in 60 minutes"
+        );
         assert_eq!(
             session_start_failed(Lang::En, "boom"),
             "Session failed to start: boom"
