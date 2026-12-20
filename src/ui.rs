@@ -299,6 +299,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     // and ask the daemon to block VT switching until the lockout expires.
     let lockout_active = Rc::new(Cell::new(false));
     let lockout_until: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
+    let lockout_displayed: Rc<Cell<u64>> = Rc::new(Cell::new(0));
 
     let lockout_title = gtk::Label::new(Some(i18n::t(Key::Unavailable)));
     lockout_title.add_css_class("ddm-lockout-title");
@@ -340,16 +341,18 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
         let detail = lockout_detail.clone();
         let active = lockout_active.clone();
         let until = lockout_until.clone();
+        let displayed = lockout_displayed.clone();
         let password = password.clone();
         let username = username_entry.clone();
         Rc::new(move |total_secs: u64, remaining_secs: u64| {
             active.set(true);
-            detail.set_label(&lockout_message(total_secs));
             let seconds = if remaining_secs > 0 {
                 remaining_secs
             } else {
                 total_secs
             };
+            displayed.set(seconds);
+            detail.set_label(&i18n::lockout_countdown(i18n::current_lang(), seconds));
             until.set(Some(std::time::Instant::now() + Duration::from_secs(seconds)));
             password.set_text("");
             password.set_editable(false);
@@ -386,13 +389,16 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
     {
         let active = lockout_active.clone();
         let until = lockout_until.clone();
+        let displayed = lockout_displayed.clone();
+        let detail = lockout_detail.clone();
         let hide = hide_lockout.clone();
-        gtk::glib::timeout_add_local(Duration::from_millis(500), move || {
+        gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
             if active.get() {
                 if let Some(deadline) = until.get() {
-                    if std::time::Instant::now() >= deadline {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
                         // Avoid stacking requests while one is in flight.
-                        until.set(Some(std::time::Instant::now() + Duration::from_secs(1)));
+                        until.set(Some(now + Duration::from_secs(1)));
                         let hide = hide.clone();
                         let active = active.clone();
                         let until = until.clone();
@@ -418,6 +424,18 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                                 }
                             },
                         );
+                    } else {
+                        let remaining = deadline.saturating_duration_since(now);
+                        let seconds = (remaining.as_secs()
+                            + u64::from(remaining.subsec_nanos() > 0))
+                        .max(1);
+                        if displayed.get() != seconds {
+                            displayed.set(seconds);
+                            detail.set_label(&i18n::lockout_countdown(
+                                i18n::current_lang(),
+                                seconds,
+                            ));
+                        }
                     }
                 }
             }
@@ -1867,25 +1885,5 @@ fn refresh_clock(clock: &gtk::Label) {
         if let Ok(time) = now.format("%H:%M") {
             clock.set_label(&time);
         }
-    }
-}
-
-
-/// Show an overlay revealer, starting its fade-in.
-/// Text shown under "不可用" for a lockout of `total_secs`.
-fn lockout_message(total_secs: u64) -> String {
-    i18n::lockout_message(i18n::current_lang(), total_secs)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::i18n::{self, Lang};
-
-    #[test]
-    fn lockout_messages() {
-        assert_eq!(i18n::lockout_message(Lang::Zh, 60), "请 1 分钟后再试");
-        assert_eq!(i18n::lockout_message(Lang::En, 60), "Try again in 1 minute");
-        assert_eq!(i18n::lockout_message(Lang::Zh, 3600), "请 1 小时后再试");
-        assert_eq!(i18n::lockout_message(Lang::En, 3600), "Try again in 1 hour");
     }
 }
