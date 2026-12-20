@@ -152,6 +152,20 @@ pub fn power_confirm(lang: Lang, action: PowerAction) -> String {
     }
 }
 
+pub fn power_confirm_unknown(lang: Lang, action: PowerAction) -> String {
+    match lang {
+        Lang::Zh => format!(
+            "无法确认是否已有其他用户登录，现在{}可能会丢失未保存的数据。仍要继续吗？",
+            power_phrase(lang, action)
+        ),
+        Lang::En => format!(
+            "Could not determine whether other users are logged in. Continuing to {} now may \
+             lose unsaved work. Continue anyway?",
+            power_phrase(lang, action)
+        ),
+    }
+}
+
 pub fn power_failed(lang: Lang, action: PowerAction, error: &str) -> String {
     match lang {
         Lang::Zh => format!("{}失败：{error}", power_label(lang, action)),
