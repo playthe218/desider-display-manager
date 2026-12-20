@@ -49,7 +49,7 @@ pub fn authenticate(user: &str, password: &str) -> Result<String, String> {
                     .map(|()| String::new())
                     .map_err(|err| err.to_string())
             } else {
-                Err("认证服务不可用：desider-display-manager.service 未运行或拒绝访问".into())
+                Err(crate::i18n::t(crate::i18n::Key::AuthServiceUnavailable).into())
             }
         }
     }
@@ -57,7 +57,8 @@ pub fn authenticate(user: &str, password: &str) -> Result<String, String> {
 
 /// Ask the backend to launch the user's session after a successful login.
 pub fn start_session(user: &str, token: &str, exec: &str) -> Result<(), String> {
-    let connection = bus().ok_or("认证后端不可用")?;
+    let connection =
+        bus().ok_or_else(|| crate::i18n::t(crate::i18n::Key::AuthBackendUnavailable))?;
     let reply = connection
         .call_method(
             Some(BUS_NAME),
@@ -174,7 +175,8 @@ pub fn power(action: PowerAction) -> Result<(), String> {
         PowerAction::Suspend => "Suspend",
     };
 
-    let connection = bus().ok_or("认证后端不可用")?;
+    let connection =
+        bus().ok_or_else(|| crate::i18n::t(crate::i18n::Key::AuthBackendUnavailable))?;
     let reply = connection
         .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), method, &())
         .map_err(|err| err.to_string())?;
