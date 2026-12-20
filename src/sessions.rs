@@ -15,14 +15,15 @@ fn is_ddm_user_service(service: &str) -> bool {
 }
 
 fn blocks_greeter(session: &Session) -> bool {
-    session.class == "user" && is_ddm_user_service(&session.service)
+    // Local VT sessions (DDM, getty on tty3, ...) must keep the greeter from
+    // stealing the screen.  SSH and other remote sessions have no VT.
+    session.class == "user" && session.vt_nr > 0
 }
 
-/// Whether the display manager already has a local user session running.
+/// Whether a local user session is already running.
 ///
-/// Only sessions opened through DDM's own PAM services count: SSH, remote
-/// desktop and other non-local sessions must not keep the greeter from
-/// starting.
+/// SSH, remote desktop and other sessions without a VT must not keep the
+/// greeter from starting.
 pub fn user_sessions_active(connection: &Connection) -> Option<bool> {
     let sessions = desider::logind::list(connection)?;
     Some(sessions.iter().any(blocks_greeter))
@@ -67,12 +68,12 @@ pub fn find_greeter(connection: &Connection) -> Option<Session> {
 mod tests {
     use super::*;
 
-    fn session(class: &str, service: &str) -> Session {
+    fn session(class: &str, service: &str, vt_nr: u32) -> Session {
         Session {
             id: "1".into(),
             user: "someone".into(),
             tty: String::new(),
-            vt_nr: 0,
+            vt_nr,
             class: class.into(),
             service: service.into(),
         }
@@ -80,9 +81,10 @@ mod tests {
 
     #[test]
     fn remote_sessions_do_not_block_the_greeter() {
-        assert!(!blocks_greeter(&session("user", "sshd")));
-        assert!(blocks_greeter(&session("user", "desider-session")));
-        assert!(blocks_greeter(&session("user", "desider-session-x11")));
-        assert!(!blocks_greeter(&session("greeter", "desider-greeter")));
+        assert!(!blocks_greeter(&session("user", "sshd", 0)));
+        assert!(blocks_greeter(&session("user", "login", 3)));
+        assert!(blocks_greeter(&session("user", "desider-session", 2)));
+        assert!(blocks_greeter(&session("user", "desider-session-x11", 2)));
+        assert!(!blocks_greeter(&session("greeter", "desider-greeter", 1)));
     }
 }
