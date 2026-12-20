@@ -14,12 +14,18 @@ fn is_ddm_user_service(service: &str) -> bool {
     DDM_USER_SERVICES.contains(&service)
 }
 
-/// Whether the display manager already has a user session running.
+fn blocks_greeter(session: &Session) -> bool {
+    session.class == "user" && is_ddm_user_service(&session.service)
+}
+
+/// Whether the display manager already has a local user session running.
 ///
-/// Used to keep the greeter from starting while somebody is logged in.
+/// Only sessions opened through DDM's own PAM services count: SSH, remote
+/// desktop and other non-local sessions must not keep the greeter from
+/// starting.
 pub fn user_sessions_active(connection: &Connection) -> Option<bool> {
     let sessions = desider::logind::list(connection)?;
-    Some(sessions.iter().any(|session| session.class == "user"))
+    Some(sessions.iter().any(blocks_greeter))
 }
 
 /// The logind session belonging to `user`'s DDM login on `tty`.
@@ -55,4 +61,28 @@ pub fn find_greeter(connection: &Connection) -> Option<Session> {
                 .find(|session| session.service == "desider-greeter")
                 .cloned()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(class: &str, service: &str) -> Session {
+        Session {
+            id: "1".into(),
+            user: "someone".into(),
+            tty: String::new(),
+            vt_nr: 0,
+            class: class.into(),
+            service: service.into(),
+        }
+    }
+
+    #[test]
+    fn remote_sessions_do_not_block_the_greeter() {
+        assert!(!blocks_greeter(&session("user", "sshd")));
+        assert!(blocks_greeter(&session("user", "desider-session")));
+        assert!(blocks_greeter(&session("user", "desider-session-x11")));
+        assert!(!blocks_greeter(&session("greeter", "desider-greeter")));
+    }
 }

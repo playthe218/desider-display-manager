@@ -27,5 +27,5 @@ Desider Display Manager {version}
                                              BannerText="<横幅文字>"
                                              DisableUserList=true|false
                                              AutologinUser/AutologinSession
+                                             UidMin/UidMax
   /etc/desider/weston.ini                    greeter 合成器配置
-  /var/lib/desider/.config/desider/display-manager.conf  UidMin/UidMax

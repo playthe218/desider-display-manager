@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,9 @@ use crate::vt;
 const GREETER_USER: &str = "desider";
 /// VT the greeter lives on; user sessions start at tty2.
 const GREETER_TTY: &str = "tty1";
+/// Start the greeter anyway after this many consecutive logind query failures.
+const GREETER_WAIT_FAILURE_LIMIT: u32 = 5;
+static GREETER_WAIT_FAILURES: AtomicU32 = AtomicU32::new(0);
 
 struct DisplayManager;
 
@@ -238,26 +242,22 @@ fn auth_gate() -> &'static Mutex<()> {
     AUTH_GATE.get_or_init(|| Mutex::new(()))
 }
 
-const LOGIN_UID_MIN: u32 = 1000;
-const LOGIN_UID_MAX: u32 = 60000;
-
 /// Accounts allowed to log in through DDM.
 ///
 /// The greeter only lists regular accounts, but manual login and autologin
 /// must enforce the same policy in the privileged backend: root, system
 /// accounts and accounts without a login shell are rejected.  Lookup goes
-/// through NSS (`getpwnam_r`), so LDAP/SSSD users are supported.
+/// through NSS (`getpwnam_r`), so LDAP/SSSD users are supported.  The UID
+/// range comes from the same system config the greeter uses.
 fn account_allowed(user: &str) -> Result<(), String> {
     let Some(info) = desider::auth::passwd_info(user) else {
         return Err("unknown account".into());
     };
-    if info.uid == 0 || !(LOGIN_UID_MIN..=LOGIN_UID_MAX).contains(&info.uid) {
+    let config = crate::config::SystemConfig::load();
+    if info.uid == 0 || !config.includes_uid(info.uid) {
         return Err("account is not a regular login account".into());
     }
-    if matches!(
-        info.shell.as_str(),
-        "" | "/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false" | "/usr/bin/false"
-    ) {
+    if !crate::config::shell_allowed(&info.shell) {
         return Err("account is not allowed to log in".into());
     }
     Ok(())
@@ -977,12 +977,34 @@ fn greeter_should_wait() -> bool {
         .map(|records| !records.is_empty())
         .unwrap_or(false);
     if locally_running {
+        GREETER_WAIT_FAILURES.store(0, Ordering::Relaxed);
         return true;
     }
 
-    desider::logind::connection()
+    match desider::logind::connection()
         .and_then(|connection| sessions::user_sessions_active(&connection))
-        .unwrap_or(true)
+    {
+        Some(active) => {
+            GREETER_WAIT_FAILURES.store(0, Ordering::Relaxed);
+            active
+        }
+        None => {
+            let failures = GREETER_WAIT_FAILURES
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if failures >= GREETER_WAIT_FAILURE_LIMIT {
+                if failures == GREETER_WAIT_FAILURE_LIMIT {
+                    eprintln!(
+                        "ddm: cannot query logind after {failures} attempts; \
+                         starting the greeter without the login check"
+                    );
+                }
+                false
+            } else {
+                true
+            }
+        }
+    }
 }
 
 /// Child mode: open the greeter PAM session, drop to the greeter user and

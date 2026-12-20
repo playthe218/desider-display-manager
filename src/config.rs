@@ -1,19 +1,51 @@
-//! DDM configuration file (`~/.config/desider/display-manager.conf`).
+//! DDM system configuration (`/etc/desider/desider-display-manager.conf`).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// System-wide settings from `/etc/desider/desider-display-manager.conf`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SystemConfig {
     pub background: Option<PathBuf>,
     pub banner_text: String,
     pub disable_user_list: bool,
     pub autologin_user: Option<String>,
     pub autologin_session: Option<String>,
+    pub uid_min: u32,
+    pub uid_max: u32,
 }
 
 const SYSTEM_CONFIG_PATH: &str = "/etc/desider/desider-display-manager.conf";
+const DEFAULT_UID_MIN: u32 = 1000;
+/// By default allow every regular UID above `uid_min`, including systemd
+/// homed (60001–60513) and high UIDs from sssd/AD.
+const DEFAULT_UID_MAX: u32 = u32::MAX;
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            background: None,
+            banner_text: String::new(),
+            disable_user_list: false,
+            autologin_user: None,
+            autologin_session: None,
+            uid_min: DEFAULT_UID_MIN,
+            uid_max: DEFAULT_UID_MAX,
+        }
+    }
+}
+
+/// A shell is usable for login unless it is empty, nologin or false.
+pub fn shell_allowed(shell: &str) -> bool {
+    if shell.trim().is_empty() {
+        return false;
+    }
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    !matches!(name, "nologin" | "false")
+}
 
 fn parse_bool(value: &str) -> bool {
     matches!(
@@ -48,6 +80,10 @@ impl SystemConfig {
         }
     }
 
+    pub fn includes_uid(&self, uid: u32) -> bool {
+        uid >= self.uid_min && uid <= self.uid_max
+    }
+
     fn parse(text: &str) -> Self {
         let mut config = Self::default();
         for line in text.lines() {
@@ -77,84 +113,6 @@ impl SystemConfig {
                 "AutologinSession" | "AUTOLOGIN_SESSION" if !value.is_empty() => {
                     config.autologin_session = Some(unquote(value));
                 }
-                _ => {}
-            }
-        }
-        config
-    }
-}
-
-/// Which accounts the greeter shows.
-#[derive(Debug, Clone)]
-pub struct Config {
-    /// Inclusive lower bound of shown UIDs.
-    pub uid_min: u32,
-    /// Inclusive upper bound of shown UIDs.
-    pub uid_max: u32,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            uid_min: 1000,
-            uid_max: 60000,
-        }
-    }
-}
-
-const DEFAULT_FILE: &str = "# Desider Display Manager configuration\n\
-#\n\
-# Inclusive range of user ids shown on the greeter.\n\
-# Narrow it if you only want some accounts.\n\
-UidMin=1000\n\
-UidMax=60000\n";
-
-/// The old default file (only uid 1000).  Existing installs are migrated.
-const OLD_DEFAULT_FILE: &str = "# Desider Display Manager configuration\n\
-#\n\
-# Inclusive range of user ids shown on the greeter.  Widen it, e.g. set\n\
-# uid_max=60000 to show every normal account.\n\
-uid_min=1000\n\
-uid_max=1000\n";
-
-pub fn path() -> PathBuf {
-    desider::config::config_dir().join("display-manager.conf")
-}
-
-impl Config {
-    /// Load the config, creating a commented default file on first run.
-    pub fn load() -> Self {
-        let path = path();
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&path, DEFAULT_FILE);
-            return Self::default();
-        }
-
-        let mut config = Self::default();
-        let Ok(text) = fs::read_to_string(&path) else {
-            return config;
-        };
-
-        // Upgrade the original "uid 1000 only" default so existing installs
-        // start showing every normal account.
-        if text.trim() == OLD_DEFAULT_FILE.trim() {
-            let _ = fs::write(&path, DEFAULT_FILE);
-            return config;
-        }
-
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim();
-            match key.trim() {
                 "UidMin" | "uid_min" => {
                     if let Ok(parsed) = value.parse() {
                         config.uid_min = parsed;
@@ -168,15 +126,10 @@ impl Config {
                 _ => {}
             }
         }
-
         if config.uid_min > config.uid_max {
             config.uid_max = config.uid_min;
         }
         config
-    }
-
-    pub fn includes(&self, uid: u32) -> bool {
-        uid >= self.uid_min && uid <= self.uid_max
     }
 }
 
@@ -193,13 +146,19 @@ mod tests {
              BannerText=\"AUTHORIZED ACCESS ONLY\"\n\
              DisableUserList=on\n\
              AutologinUser=alice\n\
-             AutologinSession=desider.desktop\n",
+             AutologinSession=desider.desktop\n\
+             UidMin=1000\n\
+             UidMax=200000\n",
         );
         assert_eq!(config.background, Some(PathBuf::from("/usr/share/bg.png")));
         assert_eq!(config.banner_text, "AUTHORIZED ACCESS ONLY");
         assert!(config.disable_user_list);
         assert_eq!(config.autologin_user.as_deref(), Some("alice"));
         assert_eq!(config.autologin_session.as_deref(), Some("desider.desktop"));
+        assert!(config.includes_uid(60100));
+        assert!(config.includes_uid(200000));
+        assert!(!config.includes_uid(999));
+        assert!(!config.includes_uid(200001));
     }
 
     #[test]
@@ -209,5 +168,18 @@ mod tests {
         );
         assert!(!config.disable_user_list);
         assert!(config.banner_text.is_empty());
+        // Defaults cover homed (60001–60513) and high sssd/AD UIDs.
+        assert!(config.includes_uid(60100));
+        assert!(config.includes_uid(200000));
+    }
+
+    #[test]
+    fn shell_policy_rejects_nologin_and_false() {
+        assert!(!super::shell_allowed("/usr/bin/nologin"));
+        assert!(!super::shell_allowed("/usr/sbin/nologin"));
+        assert!(!super::shell_allowed("/bin/false"));
+        assert!(!super::shell_allowed(""));
+        assert!(super::shell_allowed("/bin/bash"));
+        assert!(super::shell_allowed("/usr/bin/git-shell"));
     }
 }
