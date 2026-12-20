@@ -31,10 +31,8 @@ fn version() -> &'static str {
     option_env!("DDM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-const HELP: &str = include_str!("../resources/help.txt");
-
 fn print_help() {
-    print!("{}", HELP.replace("{version}", version()));
+    print!("{}", i18n::help_text(version()));
 }
 
 /// Name resolution for the account that started this process.
