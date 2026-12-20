@@ -605,11 +605,30 @@ fn spawn_user_session(
 /// daemonize, and a crashed compositor can leave applications behind.  The
 /// logind session is the authority for "this login is over".
 fn monitor_user_session(user: String, tty: String, mut child: std::process::Child) {
+    let started = Instant::now();
     let mut connection = desider::logind::connection();
     let mut absent = 0u32;
     let mut seen = false;
+    let mut child_status: Option<std::process::ExitStatus> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+
+        if child_status.is_none() {
+            if let Ok(Some(status)) = child.try_wait() {
+                child_status = Some(status);
+                if started.elapsed() < Duration::from_secs(10) {
+                    if status.success() {
+                        eprintln!("ddm: user session for {user} ended shortly after start");
+                    } else if !seen {
+                        eprintln!("ddm: user session for {user} failed to start ({status})");
+                    } else {
+                        eprintln!(
+                            "ddm: user session for {user} exited shortly after start ({status})"
+                        );
+                    }
+                }
+            }
+        }
 
         if connection.is_none() {
             connection = desider::logind::connection();
@@ -627,13 +646,13 @@ fn monitor_user_session(user: String, tty: String, mut child: std::process::Chil
                 // Once logind has seen the session, its disappearance is the
                 // authority.  If it never reported the session, only the
                 // process exiting means the login is over.
-                if seen || matches!(child.try_wait(), Ok(Some(_))) {
+                if seen || child_status.is_some() {
                     absent += 1;
                 }
             }
             None => {
                 // logind is unreachable; the child exiting is all we have.
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if child_status.is_some() {
                     absent += 1;
                 }
             }
@@ -865,6 +884,7 @@ fn try_autologin() {
 }
 
 pub fn run_display_manager(session_bus: bool) {
+    check_pam_clear_module();
     spawn_token_janitor();
     if !session_bus {
         // A previous daemon may have died while the security lockout held VT
@@ -908,6 +928,18 @@ pub fn run_display_manager(session_bus: bool) {
 
     loop {
         std::thread::park();
+    }
+}
+
+/// Warn early when the PAM helper module is missing: the session stack's
+/// `optional` line would otherwise silently skip clearing PAM_AUTHTOK.
+fn check_pam_clear_module() {
+    const MODULE: &str = "/usr/lib/security/pam_desider_clear.so";
+    if !std::path::Path::new(MODULE).is_file() {
+        eprintln!(
+            "ddm: warning: {MODULE} is missing; PAM_AUTHTOK will not be cleared \
+             after opening a session"
+        );
     }
 }
 
@@ -1025,11 +1057,7 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     ]);
     let result = run_session_child(user, command);
     drop(pam);
-    match result {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("greeter session process exited with {status}")),
-        Err(err) => Err(err),
-    }
+    finish_session(result, "greeter session")
 }
 
 /// Child mode: open a user PAM session and exec the selected session.
@@ -1097,9 +1125,26 @@ pub fn user_session(user: &str, tty: &str, exec: &str) -> Result<(), String> {
     command.arg("-c").arg(exec);
     let result = run_session_child(user, command);
     drop(pam);
+    finish_session(result, "session")
+}
+
+/// A session terminated by the signals the helper forwards (SIGTERM/SIGHUP)
+/// is a normal logout, not a startup failure.
+fn finish_session(
+    result: Result<std::process::ExitStatus, String>,
+    what: &str,
+) -> Result<(), String> {
     match result {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("session process exited with {status}")),
+        Ok(status)
+            if matches!(
+                status.signal(),
+                Some(libc::SIGTERM) | Some(libc::SIGHUP)
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(status) => Err(format!("{what} process exited with {status}")),
         Err(err) => Err(err),
     }
 }
@@ -1148,6 +1193,9 @@ fn run_session_child(
     FORWARD_SIGNAL.store(0, Ordering::SeqCst);
     install_signal_forwarding();
     loop {
+        // Poll instead of blocking in waitpid: a signal that arrives after
+        // this check is picked up on the next iteration, so it can never be
+        // stuck waiting for the child to exit.
         let signal = FORWARD_SIGNAL.swap(0, Ordering::SeqCst);
         if signal != 0 {
             // A process group may not exist yet in the tiny window before the
@@ -1160,7 +1208,7 @@ fn run_session_child(
         }
 
         let mut status = 0;
-        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if rc == -1 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1168,7 +1216,10 @@ fn run_session_child(
             }
             return Err(format!("waitpid failed: {err}"));
         }
-        return Ok(std::process::ExitStatus::from_raw(status));
+        if rc == pid {
+            return Ok(std::process::ExitStatus::from_raw(status));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

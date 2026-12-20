@@ -20,6 +20,15 @@ Requires Rust, GTK 4 and `libdesider` checked out next to this repository
 cargo build --release
 ```
 
+The session helper's PAM module is C and must be built and installed
+separately (the Arch package does this automatically):
+
+```bash
+cc -fPIC -shared -O2 -Wall -Wextra \
+  -o pam_desider_clear.so pam/pam_desider_clear.c -lpam
+sudo install -Dm755 pam_desider_clear.so /usr/lib/security/pam_desider_clear.so
+```
+
 System configuration (PAM stacks, systemd unit, D-Bus policy, weston.ini) is
 under `pam/`, `systemd/`, `dbus/`, `sysusers.d/`, `config/` and `compositor/`.
 
