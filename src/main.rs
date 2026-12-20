@@ -12,6 +12,7 @@
 mod auth_client;
 mod config;
 mod daemon;
+mod i18n;
 mod picker;
 mod presentation;
 mod sessions;
