@@ -1,0 +1,87 @@
+# Maintainer: Desider Project
+# Build: cd packaging && makepkg -f
+
+pkgname=desider-display-manager
+pkgver=0.2.0beta
+pkgrel=1
+arch=('x86_64')
+url="https://github.com/playthe218/desider-display-manager"
+license=('GPL-3.0-or-later')
+pkgdesc="Rootless-ready display manager for the Desider desktop"
+depends=('gtk4' 'libdesider' 'weston' 'pam' 'systemd' 'dbus'
+         'adwaita-icon-theme' 'noto-fonts-cjk')
+makedepends=('rust' 'gcc' 'pam')
+optdepends=('gnome-keyring: unlock the login keyring at login'
+            'kwallet-pam: unlock KWallet at login')
+# Only files an administrator is expected to edit.  The PAM stacks are tied to
+# the daemon version, so they are replaced on every upgrade.
+backup=(
+  'etc/desider/desider-display-manager.conf'
+  'etc/desider/weston.ini'
+)
+install=desider-display-manager.install
+source=()
+sha256sums=()
+
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Cargo.toml refers to libdesider by path: it must be checked out next to this
+# repository (../libdesider), both in the workspace and in a standalone clone.
+if [[ ! -f "$_root/../libdesider/Cargo.toml" ]]; then
+  echo "error: libdesider must be checked out at $_root/../libdesider" >&2
+  exit 1
+fi
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/cargo-target"
+  # `--version` reports the packaged version, not the crate version.
+  export DDM_VERSION="0.2.0-beta"
+  cargo build --release --locked \
+    --manifest-path "$_root/Cargo.toml" -p "$pkgname"
+
+  # Use makepkg's hardening flags: this module is loaded by root processes.
+  ${CC:-cc} $CFLAGS $LDFLAGS -fPIC -shared -Wall -Wextra \
+    -o "$srcdir/pam_desider_clear.so" \
+    "$_root/pam/pam_desider_clear.c" -lpam
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/cargo-target"
+  cargo test --release --locked \
+    --manifest-path "$_root/Cargo.toml" -p "$pkgname"
+}
+
+package() {
+  install -Dm755 "$srcdir/cargo-target/release/desider-display-manager" \
+    "$pkgdir/usr/bin/desider-display-manager"
+  install -Dm755 "$srcdir/pam_desider_clear.so" \
+    "$pkgdir/usr/lib/security/pam_desider_clear.so"
+
+  install -Dm644 "$_root/config/desider-display-manager.conf" \
+    "$pkgdir/etc/desider/desider-display-manager.conf"
+  install -Dm644 "$_root/compositor/weston.ini" \
+    "$pkgdir/etc/desider/weston.ini"
+
+  local stack
+  for stack in desider-display-manager desider-greeter desider-session desider-session-x11; do
+    install -Dm644 "$_root/pam/$stack" "$pkgdir/etc/pam.d/$stack"
+  done
+
+  install -Dm644 "$_root/systemd/desider-display-manager.service" \
+    "$pkgdir/usr/lib/systemd/system/desider-display-manager.service"
+  install -Dm644 "$_root/dbus/io.github.playthe218.DisplayManager.conf" \
+    "$pkgdir/usr/share/dbus-1/system.d/io.github.playthe218.DisplayManager.conf"
+  install -Dm644 "$_root/sysusers.d/desider-display-manager.conf" \
+    "$pkgdir/usr/lib/sysusers.d/desider-display-manager.conf"
+
+  # systemd-sysusers records the greeter's home path but does not create it.
+  install -Dm644 /dev/stdin \
+    "$pkgdir/usr/lib/tmpfiles.d/desider-display-manager.conf" <<'EOF'
+d /var/lib/desider 0700 desider desider -
+EOF
+
+  install -Dm644 "$_root/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

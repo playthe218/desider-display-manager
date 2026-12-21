@@ -1,0 +1,42 @@
+# pacman hooks for desider-display-manager.
+# The rootless greeter account is created on install and kept on removal.
+
+_ddm_ensure_account() {
+  if ! getent group desider >/dev/null 2>&1; then
+    groupadd -r desider 2>/dev/null || true
+  fi
+
+  if ! getent passwd desider >/dev/null 2>&1; then
+    useradd -r -g desider -d /var/lib/desider -s /usr/sbin/nologin \
+      -c "Desider greeter" desider 2>/dev/null || true
+  fi
+
+  install -d -o desider -g desider -m 0700 /var/lib/desider
+}
+
+pre_install() {
+  _ddm_ensure_account
+}
+
+post_install() {
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+pre_upgrade() {
+  _ddm_ensure_account
+}
+
+post_upgrade() {
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+pre_remove() {
+  systemctl disable desider-display-manager.service 2>/dev/null || true
+}
+
+post_remove() {
+  systemctl daemon-reload 2>/dev/null || true
+  # Keep the system account and /var/lib/desider.  Deleting the account would
+  # let a future system user reuse this UID and inherit any leftover files
+  # owned by it; administrators can remove them manually if desired.
+}

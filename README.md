@@ -32,6 +32,13 @@ sudo install -Dm755 pam_desider_clear.so /usr/lib/security/pam_desider_clear.so
 System configuration (PAM stacks, systemd unit, D-Bus policy, weston.ini) is
 under `pam/`, `systemd/`, `dbus/`, `sysusers.d/`, `config/` and `compositor/`.
 
+To build the Arch package from this repository (requires `libdesider` checked
+out at `../libdesider`):
+
+```bash
+cd packaging && makepkg -f
+```
+
 ## Configuration
 
 `/etc/desider/desider-display-manager.conf` supports:

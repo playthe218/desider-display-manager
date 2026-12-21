@@ -1,5 +1,4 @@
 /target/
-/Cargo.lock
 
 *.pkg.tar.*
 *.src.tar.*
@@ -18,3 +17,7 @@ desktop.ini
 .vscode/
 
 .claude/settings.local.json
+
+# makepkg work directories inside packaging/
+/packaging/src/
+/packaging/pkg/
