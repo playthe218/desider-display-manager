@@ -24,7 +24,7 @@ pub fn spawn() -> mpsc::Receiver<Status> {
         let mut network = NetworkState::Unknown;
         let mut ticks = 0u64;
         loop {
-            if ticks % 5 == 0 {
+            if ticks.is_multiple_of(5) {
                 network = desider::network::state();
             }
             let status = Status {

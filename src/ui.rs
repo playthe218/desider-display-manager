@@ -748,7 +748,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                 stack.set_visible_child_name("locked");
                 title.set_label(i18n::t(Key::Unavailable));
                 if remaining > 0 {
-                    let minutes = (remaining + 59) / 60;
+                    let minutes = remaining.div_ceil(60);
                     detail.set_label(&i18n::retry_minutes(i18n::current_lang(), minutes));
                     detail.set_visible(true);
                 } else {
@@ -1332,7 +1332,7 @@ pub fn build(app: &gtk::Application, mode: Mode, screenshot: Option<String>) {
                     if let Some(app) = win.application() {
                         app.quit();
                     }
-                    return gtk::glib::ControlFlow::Break;
+                    gtk::glib::ControlFlow::Break
                 }
                 Err(err) => {
                     attempts.set(attempts.get() + 1);
@@ -1513,7 +1513,7 @@ fn find_caps_indicator(widget: &gtk::Widget) -> Option<gtk::Widget> {
     None
 }
 
-/// Account lock check: shadow lock plus a current pam_faillock lockout.
+// Account lock check: shadow lock plus a current pam_faillock lockout.
 
 fn load_greeter_css() {
     let provider = gtk::CssProvider::new();

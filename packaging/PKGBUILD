@@ -2,7 +2,7 @@
 # Build: cd packaging && makepkg -f
 
 pkgname=desider-display-manager
-pkgver=0.2.0beta
+pkgver=0.2.1
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/playthe218/desider-display-manager"
@@ -36,7 +36,7 @@ build() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/cargo-target"
   # `--version` reports the packaged version, not the crate version.
-  export DDM_VERSION="0.2.0-beta"
+  export DDM_VERSION="0.2.1"
   cargo build --release --locked \
     --manifest-path "$_root/Cargo.toml" -p "$pkgname"
 
@@ -49,6 +49,7 @@ build() {
 check() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/cargo-target"
+  export LD_LIBRARY_PATH="$(rustc --print target-libdir):$CARGO_TARGET_DIR/release/deps:$CARGO_TARGET_DIR/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   cargo test --release --locked \
     --manifest-path "$_root/Cargo.toml" -p "$pkgname"
 }

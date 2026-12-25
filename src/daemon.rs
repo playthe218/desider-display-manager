@@ -112,14 +112,10 @@ fn issue_token(user: &str, password: &str) -> Result<String, String> {
 fn take_token(user: &str, token: &str) -> Option<Option<Zeroizing<String>>> {
     let mut store = tokens().lock().unwrap_or_else(|e| e.into_inner());
     prune_tokens(&mut store);
-    if let Some(index) = store
+    store
         .iter()
         .position(|entry| entry.user == user && entry.token == token)
-    {
-        Some(store.remove(index).password)
-    } else {
-        None
-    }
+        .map(|index| store.remove(index).password)
 }
 
 /// Failed password attempts before the shared lockout starts.
@@ -931,7 +927,7 @@ fn wake_greeter(reason: &str) {
     };
 
     let emitter = interface.signal_emitter();
-    if let Err(err) = zbus::block_on(DisplayManager::greeter_wake(&emitter, reason.to_string())) {
+    if let Err(err) = zbus::block_on(DisplayManager::greeter_wake(emitter, reason.to_string())) {
         eprintln!("ddm: cannot emit GreeterWake: {err}");
     }
 }
@@ -1281,6 +1277,23 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     set_env_entry(&mut session_env, "XDG_SESSION_CLASS", "greeter");
     set_env_entry(&mut session_env, "XDG_CURRENT_DESKTOP", "Desider");
     set_env_entry(&mut session_env, "XDG_SESSION_DESKTOP", "Desider");
+    // The greeter only draws a simple UI; keep GTK off the GPU so it never
+    // probes or renders on a discrete card.
+    set_env_entry(&mut session_env, "GSK_RENDERER", "cairo");
+    let igpu = integrated_drm_device();
+    let mesa_vendor = mesa_egl_vendor();
+    let use_igpu_gl = igpu.is_some() && mesa_vendor.is_some();
+    if let Some(vendor) = mesa_vendor.as_deref() {
+        if use_igpu_gl {
+            // Weston's GL renderer otherwise picks the NVIDIA EGL vendor on
+            // hybrid systems.  Restrict EGL to Mesa so GL runs on the iGPU.
+            set_env_entry(
+                &mut session_env,
+                "__EGL_VENDOR_LIBRARY_FILENAMES",
+                vendor,
+            );
+        }
+    }
     prepare_session_environment(&mut session_env, tty);
     apply_environment(&session_env);
 
@@ -1288,8 +1301,16 @@ pub fn greeter_session(user: &str, tty: &str) -> Result<(), String> {
     activate_own_session(user, tty);
 
     let mut command = Command::new("/usr/bin/weston");
+    command.arg("--config=/etc/desider/weston.ini");
+    if let Some(device) = igpu {
+        command.arg(format!("--drm-device={device}"));
+        command.arg("--renderer=gl");
+    } else {
+        // No integrated card available: stay on the software renderer rather
+        // than falling back to a discrete GPU.
+        command.arg("--renderer=pixman");
+    }
     command.args([
-        "--config=/etc/desider/weston.ini",
         "--shell=kiosk",
         "--",
         "/usr/bin/desider-display-manager",
@@ -1497,12 +1518,59 @@ fn install_signal_forwarding() {
 fn env_has(entries: &[String], key: &str) -> bool {
     entries
         .iter()
-        .any(|entry| entry.split_once('=').map_or(false, |(name, _)| name == key))
+        .any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == key))
 }
 
 fn set_env_entry(entries: &mut Vec<String>, key: &str, value: &str) {
-    entries.retain(|entry| entry.split_once('=').map_or(true, |(name, _)| name != key));
+    entries.retain(|entry| entry.split_once('=').is_none_or(|(name, _)| name != key));
     entries.push(format!("{key}={value}"));
+}
+
+/// Find the DRM card for the integrated GPU so Weston's kiosk compositor
+/// never probes or renders on a discrete card.  Integrated Intel/AMD GPUs are
+/// preferred; NVIDIA (0x10de) is skipped, and systems with no usable integrated
+/// card fall back to Weston's default device selection.
+fn integrated_drm_device() -> Option<String> {
+    integrated_drm_device_in(std::path::Path::new("/sys/class/drm"))
+}
+
+/// Path to Mesa's EGL vendor JSON so GLVND never loads the NVIDIA EGL vendor
+/// for the greeter compositor.  Returns `None` if Mesa is not installed; the
+/// caller then falls back to Weston's pixman renderer.
+fn mesa_egl_vendor() -> Option<String> {
+    let path = std::path::Path::new("/usr/share/glvnd/egl_vendor.d/50_mesa.json");
+    path.is_file().then(|| path.to_string_lossy().into_owned())
+}
+
+fn integrated_drm_device_in(drm: &std::path::Path) -> Option<String> {
+    let mut cards: Vec<(u32, String, bool)> = Vec::new();
+    for entry in std::fs::read_dir(drm).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = name.strip_prefix("card").and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let device = entry.path().join("device");
+        let vendor = std::fs::read_to_string(device.join("vendor"))
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        // Only integrated vendors are candidates; skip NVIDIA discrete GPUs.
+        if !matches!(vendor.as_deref(), Some("0x8086") | Some("0x1002")) {
+            continue;
+        }
+        let boot_vga = std::fs::read_to_string(device.join("boot_vga"))
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        cards.push((number, format!("card{number}"), boot_vga));
+    }
+    cards.sort_by_key(|(number, _, _)| *number);
+    cards
+        .iter()
+        .find(|(_, _, boot_vga)| *boot_vga)
+        .or_else(|| cards.first())
+        .map(|(_, name, _)| name.clone())
 }
 
 fn prepare_session_environment(entries: &mut Vec<String>, tty: &str) {
@@ -1574,8 +1642,31 @@ fn apply_environment(entries: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{lockout_duration, parse_security_state};
+    use super::{integrated_drm_device_in, lockout_duration, parse_security_state};
     use std::time::Duration;
+
+    #[test]
+    fn picks_integrated_drm_card_not_nvidia() {
+        let dir = std::env::temp_dir().join(format!(
+            "desider-ddm-drm-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (card, vendor, boot) in [
+            ("card0", "0x10de\n", None),
+            ("card1", "0x8086\n", Some("1\n")),
+            ("card1-DP-1", "0x8086\n", Some("1\n")),
+        ] {
+            let device = dir.join(card).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("vendor"), vendor).unwrap();
+            if let Some(boot) = boot {
+                std::fs::write(device.join("boot_vga"), boot).unwrap();
+            }
+        }
+        assert_eq!(integrated_drm_device_in(&dir).as_deref(), Some("card1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn lockout_ladder() {
