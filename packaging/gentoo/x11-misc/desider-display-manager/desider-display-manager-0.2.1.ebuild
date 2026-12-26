@@ -181,6 +181,8 @@ IUSE=""
 RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C prefer-dynamic -C lto=off"
 
 RDEPEND="
+	acct-group/desider
+	acct-user/desider
 	>=dev-libs/libdesider-${LIBDESIDER_PV}
 	dev-libs/weston
 	gui-libs/gtk:4
