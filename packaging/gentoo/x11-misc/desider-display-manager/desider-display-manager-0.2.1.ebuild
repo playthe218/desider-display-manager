@@ -184,11 +184,12 @@ RDEPEND="
 	acct-group/desider
 	acct-user/desider
 	>=dev-libs/libdesider-${LIBDESIDER_PV}
-	dev-libs/weston
+	dev-libs/weston[kiosk]
 	gui-libs/gtk:4
 	media-fonts/noto-cjk
 	sys-apps/dbus
-	sys-apps/systemd
+	media-libs/mesa
+	sys-apps/systemd[pam]
 	sys-libs/pam
 	x11-themes/adwaita-icon-theme
 "
@@ -230,6 +231,11 @@ src_test() {
 src_install() {
 	dobin "$(cargo_target_dir)/desider-display-manager"
 	dopammod "${T}/pam_desider_clear.so"
+	# The daemon checks the Arch-style path even on multilib Gentoo.
+	if [[ $(get_libdir) != lib ]]; then
+		dosym "/$(get_libdir)/security/pam_desider_clear.so" \
+			/usr/lib/security/pam_desider_clear.so
+	fi
 
 	insinto /etc/desider
 	doins config/desider-display-manager.conf
