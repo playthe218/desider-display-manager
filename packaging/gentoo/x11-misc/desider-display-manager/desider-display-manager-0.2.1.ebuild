@@ -160,7 +160,7 @@ CRATES="
 	zvariant_utils@3.3.1
 "
 
-inherit cargo multilib pam
+inherit cargo multilib pam tmpfiles
 
 DESCRIPTION="Display manager and greeter for the Desider desktop"
 HOMEPAGE="https://github.com/playthe218/desider-display-manager"
@@ -254,10 +254,14 @@ src_install() {
 	insinto /usr/lib/sysusers.d
 	doins sysusers.d/desider-display-manager.conf
 
-	insinto /usr/lib/tmpfiles.d
 	echo "d /var/lib/desider 0700 desider desider -" \
 		> "${T}/desider-display-manager.conf" || die
-	doins "${T}/desider-display-manager.conf"
+	newtmpfiles "${T}/desider-display-manager.conf" \
+		desider-display-manager.conf
 
 	dodoc LICENSE README.md
+}
+
+pkg_postinst() {
+	tmpfiles_process desider-display-manager.conf
 }
