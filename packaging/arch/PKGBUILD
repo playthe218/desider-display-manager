@@ -1,5 +1,5 @@
 # Maintainer: Desider Project
-# Build: cd packaging && makepkg -f
+# Build: cd packaging/arch && makepkg -f
 
 pkgname=desider-display-manager
 pkgver=0.2.1
@@ -23,7 +23,7 @@ install=desider-display-manager.install
 source=()
 sha256sums=()
 
-_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Cargo.toml refers to libdesider by path: it must be checked out next to this
 # repository (../libdesider), both in the workspace and in a standalone clone.

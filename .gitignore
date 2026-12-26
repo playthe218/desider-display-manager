@@ -19,5 +19,5 @@ desktop.ini
 .claude/settings.local.json
 
 # makepkg work directories inside packaging/
-/packaging/src/
-/packaging/pkg/
+/packaging/arch/src/
+/packaging/arch/pkg/
